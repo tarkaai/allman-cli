@@ -61,9 +61,28 @@ export interface AuthOptions {
   proxy?: ProxyConfig;
 }
 
+/**
+ * Message for a failed wait-for-login. Only Playwright's `TimeoutError` is a
+ * timeout; closing the window rejects `waitForURL` immediately and must not
+ * claim five minutes passed. (`err.name` rather than `errors.TimeoutError`:
+ * a runtime import from "playwright" would be undefined in the test mocks.)
+ */
+function describeLoginWaitFailure(err: unknown, closed: boolean): string {
+  if (err instanceof Error && err.name === "TimeoutError") {
+    return `Login timed out after ${LOGIN_TIMEOUT_MS / 1000}s. Please try again.`;
+  }
+  if (closed) {
+    return "The browser window was closed before login completed. Please try again.";
+  }
+  const detail = (err instanceof Error ? err.message : String(err)).split("\n")[0];
+  return `Browser error while waiting for login: ${detail}`;
+}
+
 /** A browser we can log in with, however it was obtained. */
 interface LoginBrowser {
   context: BrowserContext;
+  isConnected: () => boolean;
+  /** Never rejects: an already-dead browser must not mask the real failure. */
   close: () => Promise<void>;
 }
 
@@ -90,7 +109,11 @@ async function launchLocalBrowser(options: AuthOptions): Promise<LoginBrowser> {
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     viewport: { width: 1280, height: 800 },
   });
-  return { context, close: () => browser.close().catch(() => {}) };
+  return {
+    context,
+    isConnected: () => browser.isConnected(),
+    close: () => browser.close().catch(() => {}),
+  };
 }
 
 /**
@@ -105,7 +128,7 @@ export async function runLogin(options: AuthOptions = {}): Promise<AuthResult> {
     return failure(String((err as Error).message ?? err));
   }
   try {
-    return await captureSession(browser.context, options);
+    return await captureSession(browser, options);
   } finally {
     await browser.close();
   }
@@ -128,7 +151,8 @@ function failure(error: string): AuthResult {
  * Everything after "we have a browser": inject known cookies, wait for the
  * user to finish logging in, then read the session out. Browser-agnostic.
  */
-async function captureSession(context: BrowserContext, options: AuthOptions): Promise<AuthResult> {
+async function captureSession(browser: LoginBrowser, options: AuthOptions): Promise<AuthResult> {
+  const { context } = browser;
   // Inject existing cookies if provided (may let us skip login entirely)
   if (options.existingCookieJar) {
     try {
@@ -192,8 +216,12 @@ async function captureSession(context: BrowserContext, options: AuthOptions): Pr
   );
   try {
     await page.waitForURL(FEED_URL_PATTERN, { timeout: LOGIN_TIMEOUT_MS });
-  } catch {
-    return failure(`Login timed out after ${LOGIN_TIMEOUT_MS / 1000}s. Please try again.`);
+  } catch (err) {
+    // Read this before the browser is closed (runLogin's finally): close()
+    // makes both checks true.
+    const closed = page.isClosed() || !browser.isConnected();
+    output.debug(`wait-for-login failed: ${String(err)}`);
+    return failure(describeLoginWaitFailure(err, closed));
   }
 
   output.success("Login detected — extracting session...");
