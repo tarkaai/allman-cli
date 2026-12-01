@@ -85,8 +85,8 @@ program
     await loginCommand({
       account: opts.account ?? globalOpts.account,
       store: opts.store ?? globalOpts.store,
-      // commander: unset → true (because --no-proxy exists), --no-proxy → false
-      proxy: opts.proxy === true ? undefined : opts.proxy,
+      // string = set this proxy, false = --no-proxy, anything else = leave as is
+      proxy: typeof opts.proxy === "string" || opts.proxy === false ? opts.proxy : undefined,
       cdpUrl: opts.cdpUrl,
       cookies: opts.cookies,
       salesnav: opts.salesnav,

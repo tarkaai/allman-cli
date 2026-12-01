@@ -7,9 +7,9 @@ LinkedIn messenger CLI. File-backed, git-versioned, designed for AI agents and h
 - **Bun** (latest via asdf) — runtime and build tool
 - **TypeScript** (strict) — language
 - **commander** — CLI framework
-- **playwright** (Chromium, headed) — browser auth only
+- **playwright** (Chromium, headed) — the default (local) login flow + headless queryId capture
 - **axios** + **tough-cookie** — HTTP client
-- **tunnel** — HTTP proxy support
+- **https-proxy-agent** — per-account HTTP proxy (NOT `tunnel`: Bun ignores it and connects directly)
 - **simple-git** — git auto-commit
 - **vitest** — testing
 - **biome** — lint + format
@@ -21,7 +21,7 @@ See `PLAN.md` for full details. Short version:
 ```
 src/index.ts                 CLI entry (commander)
 src/commands/                One file per subcommand
-src/linkedin/auth/           Playwright-based interactive login
+src/linkedin/auth/           Login flows: local Playwright, remote browser over raw CDP, cookie import
 src/linkedin/api/            Axios client with LinkedIn headers + cookie management
 src/linkedin/realtime/       SSE stream client with reconnect
 src/store/                   File store: RECORD.json files + JSONL messages + git
@@ -127,6 +127,40 @@ trackingId: UUID v4 converted to byte array (see existing message-sender.ts)
 For **new conversations** (no existing thread), omit `conversationUrn` from the `message` object
 entirely — do not set it to empty string. LinkedIn returns 400 if it is present but malformed.
 
+### Per-account proxy (never bypassed)
+An account's `config.json` proxy must cover **every** request made with that
+account's cookies. The rules, enforced by `tests/unit/proxy-transport.test.ts`:
+
+- All of it lives in `linkedin/api/proxy.ts`. `LinkedInApiClient.request()` applies
+  it automatically; any **raw** axios call made with the account's jar must spread
+  `...client.transportConfig()` and map failures with `client.transportError(err)`
+  (see `media.ts`, `media-upload.ts`, `sse-client.ts`, `queryid-capture.ts`).
+  Don't use global `fetch` for LinkedIn traffic. Every `chromium.launch` passes
+  `toPlaywrightProxy(...)`. Structural guard tests fail on a call site that forgets.
+- No direct fallback, ever: a proxied request that can't use the proxy throws
+  `PROXY_ERROR` naming `host:port` (never the credentials).
+- **Bun vs Node**: Bun ignores a custom agent's socket factory and only honours
+  `agent.proxy`, so a `tunnel` agent silently went direct in the shipped binary
+  while passing on Node. vitest runs on Node — the proxy scenarios therefore run
+  again in a Bun subprocess (`bun scripts/proxy-smoke.ts`). Keep both.
+- `login --proxy` merges into `config.json` (never replace the file: rate limits and
+  the git remote live there); `--no-proxy` removes it.
+
+### Login flows (browser-agnostic)
+`login` only needs a cookie jar, so `commands/login.ts` talks to a `LoginFlow`
+(`auth/login-flow.ts`) and never to a browser:
+
+- `local` (default) — `playwright-auth.ts`, headed Chromium launched through the proxy.
+- `remote` (`--cdp-url` / `ALLMAN_CDP_URL`) — `cdp-login.ts`, a ~10-method raw CDP
+  client over the platform `WebSocket`. No Playwright: `connectOverCDP` does not work
+  on Bun (its bundled `ws` never finishes the handshake). Works with any CDP endpoint
+  (hosted providers, `--remote-debugging-port`). Closes only its own tab; never
+  `Browser.close`. The account proxy is not applied — the provider owns that network path.
+- `cookies` (`--cookies <file|->`) — `cookie-import.ts`, no browser at all.
+
+Remote and cookie flows return no profile; `login.ts` identifies the session through
+the API (`getMyProfile`). A new flow = another `LoginFlow` from `selectLoginFlow`.
+
 ### Rate limiting
 Outbound message sends are rate-limited per account. Default: 3000ms between sends.
 
@@ -192,7 +226,7 @@ This separation is mandatory — agents parse stdout.
 ## Commands
 
 ```
-allman login [--account <slug>] [--proxy host:port[:user:pass]]
+allman login [--account <slug>] [--proxy host:port[:user:pass] | --no-proxy] [--cdp-url <url> | --cookies <file|->]
 allman logout [--account <slug>]
 allman status [--account <slug>] [--json]
 allman sync [--account <slug>] [--since 3mo|6mo|1y|YYYY-MM-DD]
@@ -317,6 +351,7 @@ ALLMAN_ACCOUNT      Default account slug
 ALLMAN_SEARCH_CLUSTERS_QID  Override the flagship people-search queryId (else auto-discovered)
 ALLMAN_PROFILE_DECORATION   Override the `enrich` profile decoration (else FullProfile default)
 PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH  Use existing Chromium
+ALLMAN_CDP_URL      Remote browser CDP endpoint for `login` (same as --cdp-url)
 ```
 
 ## Development
