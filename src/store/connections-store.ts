@@ -16,7 +16,7 @@
  * preserving the original `firstSeenAt`, so git history shows when each
  * connection first appeared and was last confirmed.
  */
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ProfileRaw as ProfileRawPayload } from "../linkedin/api/endpoints/profile-detail.js";
 import type { SalesnavPosition, SalesnavSpotlight } from "../linkedin/api/endpoints/salesnav.js";
@@ -274,19 +274,69 @@ export interface StoredCompany {
   lastSeenAt: string;
 }
 
-/** A connection invitation we sent (via `allman connect`). */
+/**
+ * A connection invitation we sent. Written by `allman connect`; `allman
+ * withdraw` also creates one for an invitation it found in LinkedIn's own
+ * sent list (sent from the web or the app), so the withdraw has a record.
+ */
 export interface StoredInvitation {
   /** Invitee flagship profile id (the filename key). */
   inviteeId: string;
   /** `urn:li:fsd_profile:<inviteeId>` */
   inviteeUrn: string;
   publicIdentifier: string | null;
-  /** The custom note sent with the invite, if any. */
+  /** The custom note sent with the invite, if any (unknown for `origin: "linkedin"`). */
   note: string | null;
   /** `urn:li:fsd_invitation:<id>` returned by LinkedIn on success. */
   invitationUrn: string;
-  sentAt: string;
+  /** When allman sent it; null when the invitation was not sent by allman. */
+  sentAt: string | null;
+  /** Absent = sent by `allman connect`; "linkedin" = discovered in the sent list. */
+  origin?: "linkedin";
+  firstName?: string | null;
+  lastName?: string | null;
+  /**
+   * When `allman withdraw` withdrew it. LinkedIn blocks a new invitation to
+   * the same member for up to three weeks afterwards, and a withdrawn
+   * invitation cannot be restored.
+   */
+  withdrawnAt?: string;
 }
+
+export type WithdrawFailureReason =
+  /** The person is in the local connections store — the invite was accepted. */
+  | "already_connected"
+  /** No pending invitation to this person in LinkedIn's sent list. */
+  | "not_pending"
+  /** LinkedIn answered but did not confirm the withdraw. */
+  | "rejected"
+  /** HTTP / auth / proxy / network failure. */
+  | "request_failed";
+
+/**
+ * One `allman withdraw` attempt — a line of `invitations/withdrawals.jsonl`.
+ * Every attempt is logged, failed ones included, so there is a record of what
+ * was tried even when no invitation record exists for the person.
+ */
+export interface WithdrawAttempt {
+  at: string;
+  /** What the user passed. */
+  target: string;
+  ok: boolean;
+  inviteeId: string | null;
+  publicIdentifier: string | null;
+  invitationUrn: string | null;
+  /** Where the invitation id came from. */
+  source: "store" | "linkedin" | null;
+  /** Failure class; null on success. */
+  reason: WithdrawFailureReason | null;
+  /** LinkedIn's (or the transport's) message. */
+  message: string | null;
+  statusCode: number | null;
+}
+
+/** Append-only log of withdraw attempts, inside `invitations/`. */
+export const WITHDRAWALS_LOG = "withdrawals.jsonl";
 
 export interface ConnectionOfTargetMeta {
   /** Input the user passed (slug). */
@@ -501,12 +551,23 @@ export class ConnectionsStore {
 
   /** Read a previously recorded invitation by invitee id (null if none). */
   async readInvitation(inviteeId: string): Promise<StoredInvitation | null> {
-    try {
-      const raw = await readFile(join(this.accountDir, "invitations", `${inviteeId}.json`), "utf8");
-      return JSON.parse(raw) as StoredInvitation;
-    } catch {
-      return null;
-    }
+    return readJson<StoredInvitation>(join(this.accountDir, "invitations", `${inviteeId}.json`));
+  }
+
+  /** Read an invitation by invitee id OR public slug (the `{slug}` symlink). */
+  async findInvitation(idOrSlug: string): Promise<StoredInvitation | null> {
+    if (!idOrSlug || idOrSlug.includes("/") || idOrSlug.startsWith(".")) return null;
+    return (
+      (await this.readInvitation(idOrSlug)) ??
+      (await readJson<StoredInvitation>(join(this.accountDir, "invitations", idOrSlug)))
+    );
+  }
+
+  /** Append one `allman withdraw` attempt (success or failure) to the log. */
+  async appendWithdrawAttempt(attempt: WithdrawAttempt): Promise<void> {
+    const dir = join(this.accountDir, "invitations");
+    await mkdir(dir, { recursive: true });
+    await appendFile(join(dir, WITHDRAWALS_LOG), `${JSON.stringify(attempt)}\n`, "utf8");
   }
 
   /**

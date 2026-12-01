@@ -45,6 +45,7 @@ tests/integration/           Mock network responses
 │   │   ├── RECORD.json              # contact + conversation + sync state (+ group fields)
 │   │   └── messages/YYYY-MM.jsonl
 │   ├── connections/                 # `connections`: {flagshipId}.json + {slug} symlinks
+│   ├── invitations/                 # `connect`/`withdraw`: {inviteeId}.json + {slug} symlinks, withdrawals.jsonl
 │   ├── connections-of/{targetId}/   # `connections-of`: RECORD.json + per-result files + symlinks
 │   ├── {profileId} -> {convId}      # symlink: contact profile ID → 1:1 conversation (never a group)
 │   └── {slug} -> {convId}           # symlink: LinkedIn slug → 1:1 conversation (never a group)
@@ -261,6 +262,7 @@ allman connections [--salesnav|--flagship] [--limit N] [--csv <path>] [--no-save
 allman connections-of <slug> [--flagship|--salesnav] [--region <ids>] [--exclude-region <ids>] [--seniority <ids>] [--exclude-seniority <ids>] [--relationship 1st|2nd|all] [--slice] [--limit N] [--csv <path>] [--no-save] [--json]
 allman enrich [target] [--deep] [--force] [--limit N] [--json]
 allman connect <slug|url|urn> [--note <text>] [--dry-run] [--json]
+allman withdraw <slug|url|urn> [--dry-run] [--json]   # withdraw a pending sent invitation
 allman store path|commit|status
 ```
 
@@ -360,6 +362,39 @@ before touching either:
   so the data moved behind GraphQL). See `endpoints/relationships.ts`. A store
   miss means "not known locally", not "definitely not connected" — LinkedIn
   still rejects true duplicates server-side.
+
+### Withdrawing invitations (`withdraw`) — verified live 2026-11-30
+- LinkedIn's invitation manager is **SDUI**, not voyager REST: it posts actions to
+  `/flagship-web/rsc-action/actions/…` and answers with a React Server Components
+  stream (`<id>:<json>` lines, `application/octet-stream`) that axios returns as a
+  **string**. Both calls go through `LinkedInApiClient.request()` like everything
+  else (cookies, csrf, proxy); the default voyager headers are accepted. Captured
+  from the web client — see the header comment in `endpoints/invitations.ts`.
+- **List** — `POST actions/pagination?sduiid=…pagers.mynetwork.scribeSentInvitationManagerList`,
+  `invitationStartIndex` 0, 10, 20… (page size is fixed at 10, newest first). We
+  parse only each card's Withdraw-button payload (`profileUrn`, `inviteeVanityName`,
+  `firstName`, `lastName`, `invitationUrn.invitationId`), anchored on the invitation
+  id (`parseSentInvitationsPage`). Don't parse anything else out of the stream.
+- **Withdraw** — `POST actions/server-request?sduiid=…requests.mynetwork.addaWithdrawInvitation`.
+  Required: `profileUrn` (a **bare** profile id, no `urn:li:` prefix) and
+  `invitationUrn: { invitationId }`. Names/vanity only personalise the toast.
+- **Outcomes**: success = HTTP 200 with `response.errors: []`; unknown invitation =
+  HTTP 200 with `errors: [{ message: "Failed to withdraw invitation (response code: null)" }]`;
+  malformed id = HTTP 500. `parseWithdrawResponse` treats anything it can't
+  recognise as a failure. **The call is idempotent** — an already-withdrawn
+  invitation also returns success.
+- **Flow** (`commands/withdraw.ts`): local `invitations/` record → one request;
+  otherwise walk the sent list (1–3s between pages) and create a record with
+  `origin: "linkedin"`, `sentAt: null`. Success stamps `withdrawnAt`. **Every
+  attempt, failed or not, is appended to `invitations/withdrawals.jsonl`**
+  (`reason`: `not_pending` | `already_connected` | `rejected` | `request_failed`)
+  and committed *before* the non-zero exit — `output.error(…, 1)` exits
+  immediately, so nothing may come after it.
+- **Policy** (linkedin.com/help/linkedin/answer/a568295): withdraw any time before
+  acceptance; recipient not notified; no re-invite to the same member for up to
+  3 weeks (`REINVITE_COOLDOWN_MS` — `connect` refuses inside it, allows after);
+  can't be restored; no bulk withdraw (one per run, `rateLimit.minWithdrawIntervalMs`,
+  default 5s, persisted as `rate-state.json:lastWithdrawAt`).
 
 ## Environment variables
 

@@ -18,7 +18,7 @@ const INVITATION_URN = "urn:li:fsd_invitation:7000000000000000000";
 const h = vi.hoisted(() => {
   interface State {
     connections: Set<string>;
-    invitations: Map<string, { sentAt: string; note: string | null }>;
+    invitations: Map<string, { sentAt: string; note: string | null; withdrawnAt?: string }>;
     rateState: Record<string, unknown> | null;
     config: Record<string, unknown>;
     seat: boolean;
@@ -183,6 +183,33 @@ describe("connect: duplicate guards", () => {
     await connectCommand(SLUG, {});
     expect(h.out.successes[0]).toMatch(/Already invited/);
     expect(h.posts).toHaveLength(0);
+  });
+
+  it("refuses to re-invite inside LinkedIn's 3-week window after a withdraw", async () => {
+    const withdrawnAt = new Date(Date.now() - 5 * 86_400_000).toISOString();
+    h.state.invitations.set(TARGET_ID, {
+      sentAt: "2026-06-01T00:00:00.000Z",
+      note: null,
+      withdrawnAt,
+    });
+    await connectCommand(SLUG, {});
+    expect(h.out.errors[0]).toMatch(/withdrew an invitation.*3 weeks/);
+    expect(h.posts).toHaveLength(0);
+  });
+
+  it("allows a new invitation once the 3 weeks have passed", async () => {
+    const withdrawnAt = new Date(Date.now() - 22 * 86_400_000).toISOString();
+    h.state.invitations.set(TARGET_ID, {
+      sentAt: "2026-06-01T00:00:00.000Z",
+      note: null,
+      withdrawnAt,
+    });
+    await connectCommand(SLUG, {});
+    expect(h.posts).toHaveLength(1);
+    // The fresh invitation replaces the withdrawn record.
+    expect(
+      (h.state.invitations.get(TARGET_ID) as { withdrawnAt?: string }).withdrawnAt
+    ).toBeUndefined();
   });
 });
 

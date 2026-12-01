@@ -13,6 +13,8 @@
  *   - Rate-limits invitations on their own slow throttle (default 1/min),
  *     persisted across runs.
  *   - `--dry-run` previews without sending.
+ *   - Refuses to re-invite someone whose invitation was withdrawn (`allman
+ *     withdraw`) less than three weeks ago — LinkedIn blocks that anyway.
  */
 
 import { LinkedInError } from "../linkedin/api/client.js";
@@ -27,6 +29,7 @@ import { buildRateLimiter } from "../utils/rate-limiter.js";
 import { slugFromUrl } from "../utils/slug.js";
 import { isUrn, profileUrnId } from "../utils/urn.js";
 import { hasSalesNavSeat } from "./connections-of.js";
+import { REINVITE_COOLDOWN_MS } from "./withdraw.js";
 
 /** Default minimum interval between invitations (ms). Deliberately slow. */
 const DEFAULT_INVITE_INTERVAL_MS = 60_000;
@@ -107,10 +110,21 @@ export async function connectCommand(target: string, opts: ConnectOptions): Prom
     return;
   }
   const priorInvite = await cstore.readInvitation(inviteeId);
-  if (priorInvite) {
-    output.success(
-      `Already invited ${slug ?? profileUrn} on ${priorInvite.sentAt.slice(0, 10)}. Nothing to do.`
-    );
+  if (priorInvite?.withdrawnAt) {
+    // Withdrawn with `allman withdraw`: LinkedIn refuses a new invitation to
+    // the same member for up to three weeks. After that, inviting again is fine.
+    const reinviteAt = Date.parse(priorInvite.withdrawnAt) + REINVITE_COOLDOWN_MS;
+    if (Date.now() < reinviteAt) {
+      output.error(
+        `You withdrew an invitation to ${slug ?? profileUrn} on ${priorInvite.withdrawnAt.slice(0, 10)}. ` +
+          `LinkedIn blocks re-inviting the same person for up to 3 weeks — try again after ${new Date(reinviteAt).toISOString().slice(0, 10)}.`,
+        1
+      );
+      return;
+    }
+  } else if (priorInvite) {
+    const when = priorInvite.sentAt ? ` on ${priorInvite.sentAt.slice(0, 10)}` : "";
+    output.success(`Already invited ${slug ?? profileUrn}${when}. Nothing to do.`);
     return;
   }
 
