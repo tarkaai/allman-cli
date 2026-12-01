@@ -152,7 +152,7 @@ export async function importCookies(text: string): Promise<AuthResult> {
 
   const now = Date.now() / 1000;
   const live = cookies.filter(
-    (c) => c.domain.includes("linkedin.com") && (c.expires === undefined || c.expires > now)
+    (c) => /(^|\.)linkedin\.com$/i.test(c.domain) && (c.expires === undefined || c.expires > now)
   );
   const missing = REQUIRED.filter((name) => !live.some((c) => c.name === name && c.value));
   if (missing.length > 0) {

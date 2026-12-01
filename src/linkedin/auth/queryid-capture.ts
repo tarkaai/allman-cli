@@ -134,7 +134,7 @@ async function discoverCandidates(
         responseType: "text",
         timeout: 60_000,
         maxContentLength: Number.POSITIVE_INFINITY,
-        ...apiClient.transportConfig(),
+        ...apiClient.transportConfig(url),
       });
       for (const m of text.matchAll(HASH_RX)) candidates.add(m[0]);
     } catch {

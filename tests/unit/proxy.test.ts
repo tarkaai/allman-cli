@@ -34,6 +34,17 @@ describe("parseProxySpec", () => {
     });
   });
 
+  it("accepts an explicit default port, which URL parsing would otherwise drop", () => {
+    expect(parseProxySpec("http://proxy.example:80")).toEqual({ host: "proxy.example", port: 80 });
+    expect(parseProxySpec("http://alice:pw@proxy.example:80/")).toMatchObject({ port: 80 });
+  });
+
+  it("rejects malformed percent-encoding and paths with a clear message", () => {
+    expect(() => parseProxySpec("http://u:p%zz@proxy.example:8080")).toThrow(/percent-encoding/);
+    expect(() => parseProxySpec("http://proxy.example:8080/some/path")).toThrow(/path or query/);
+    expect(() => parseProxySpec("http://proxy.example:8080?x=1")).toThrow(/path or query/);
+  });
+
   it("parses bracketed IPv6 hosts", () => {
     expect(parseProxySpec("[::1]:8080")).toEqual({ host: "::1", port: 8080 });
     expect(parseProxySpec("http://[::1]:8080")).toEqual({ host: "::1", port: 8080 });

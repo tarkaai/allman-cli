@@ -35,11 +35,11 @@ export async function downloadMedia(
     maxRedirects: 5,
     timeout: 60_000,
     validateStatus: () => true,
-    ...client.transportConfig(),
+    ...client.transportConfig(url),
   }).catch((err: unknown) => {
     throw client.transportError(err);
   });
-  const proxyErr = client.transportStatusError(response.status);
+  const proxyErr = await client.transportStatusError(response.status, url);
   if (proxyErr) throw proxyErr;
   if (response.status < 200 || response.status >= 300) {
     throw new Error(`LinkedIn media download failed: HTTP ${response.status}`);

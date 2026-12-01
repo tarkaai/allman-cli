@@ -13,6 +13,7 @@
  */
 
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import { buildApiClient, type LinkedInApiClient } from "../../src/linkedin/api/client.js";
 import { downloadMedia } from "../../src/linkedin/api/endpoints/media.js";
@@ -29,19 +30,52 @@ export interface ProxyRig {
   connects: Array<{ target: string; auth: string | null }>;
   /** Connections that reached the target WITHOUT going through the proxy. */
   directHits: () => number;
+  /** HTTP requests that arrived at the TLS target through a tunnel (tunnel mode). */
+  tunnelled: Array<{ method: string; url: string; cookie: string | null }>;
+  /**
+   * How the proxy answers CONNECT: a status to refuse with (default 502), or
+   * "tunnel" to really forward to the target.
+   */
+  setConnect: (behaviour: number | "tunnel") => void;
   reset: () => void;
   stopProxy: () => Promise<void>;
   close: () => Promise<void>;
 }
 
-export async function startProxyRig(): Promise<ProxyRig> {
-  let direct = 0;
-  const connects: ProxyRig["connects"] = [];
+export async function startProxyRig(tls?: { key: string; cert: string }): Promise<ProxyRig> {
+  // The harness targets 127.0.0.1; a developer's NO_PROXY would (correctly)
+  // make the client refuse. The NO_PROXY behaviour has its own tests.
+  delete process.env.NO_PROXY;
+  delete process.env.no_proxy;
 
-  const target = net.createServer((socket) => {
-    direct += 1;
-    socket.destroy();
-  });
+  /** Remote ports of every connection the target accepted. */
+  let arrivals: number[] = [];
+  let behaviour: number | "tunnel" = 502;
+  const connects: ProxyRig["connects"] = [];
+  const tunnelled: ProxyRig["tunnelled"] = [];
+  /** Local ports of sockets the proxy itself opened to the target. */
+  const viaProxy = new Set<number>();
+
+  // With TLS material the target is a real HTTPS server (for tunnel tests);
+  // otherwise a bare listener. Either way a connection that did not come from
+  // the proxy is a bypass.
+  // Classified when read, not on arrival: the target's "connection" event can
+  // fire before the proxy has noted its own upstream socket.
+  const countDirect = (socket: net.Socket) => {
+    arrivals.push(socket.remotePort ?? -1);
+  };
+  const target: net.Server = tls
+    ? https.createServer(tls, (req, res) => {
+        tunnelled.push({
+          method: req.method ?? "",
+          url: req.url ?? "",
+          cookie: (req.headers.cookie as string | undefined) ?? null,
+        });
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ ok: true }));
+      })
+    : net.createServer((socket) => socket.destroy());
+  target.on("connection", countDirect);
   await new Promise<void>((r) => target.listen(0, "127.0.0.1", r));
 
   const proxy = http.createServer((_req, res) => {
@@ -53,9 +87,21 @@ export async function startProxyRig(): Promise<ProxyRig> {
       target: req.url ?? "",
       auth: (req.headers["proxy-authorization"] as string | undefined) ?? null,
     });
-    // Refuse the tunnel: the request provably went to the proxy, and nothing
-    // is forwarded anywhere.
-    socket.end("HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n");
+    if (behaviour !== "tunnel") {
+      // Refuse the tunnel: the request provably went to the proxy, and nothing
+      // is forwarded anywhere.
+      socket.end(`HTTP/1.1 ${behaviour} Refused\r\ncontent-length: 0\r\n\r\n`);
+      return;
+    }
+    const [host, port] = (req.url ?? "").split(":");
+    const upstream = net.connect({ host: host ?? "127.0.0.1", port: Number(port) }, () => {
+      viaProxy.add(upstream.localPort ?? -1);
+      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+    upstream.on("error", () => socket.destroy());
+    socket.on("error", () => upstream.destroy());
   });
   await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
 
@@ -73,14 +119,20 @@ export async function startProxyRig(): Promise<ProxyRig> {
     targetOrigin: `https://127.0.0.1:${targetPort}`,
     targetHostPort: `127.0.0.1:${targetPort}`,
     connects,
-    directHits: () => direct,
+    tunnelled,
+    setConnect: (next) => {
+      behaviour = next;
+    },
+    directHits: () => arrivals.filter((port) => !viaProxy.has(port)).length,
     reset: () => {
-      direct = 0;
+      arrivals = [];
       connects.length = 0;
+      tunnelled.length = 0;
     },
     stopProxy,
     close: async () => {
       await stopProxy();
+      (target as unknown as { closeAllConnections?: () => void }).closeAllConnections?.();
       await new Promise<void>((r) => target.close(() => r()));
     },
   };
@@ -96,7 +148,14 @@ const ACCOUNT: AccountRecord = {
   userType: null,
   networkSize: null,
   status: "authenticated",
-  cookieJar: null,
+  cookieJar: {
+    version: "tough-cookie@6.0.0",
+    storeType: "MemoryCookieStore",
+    rejectPublicSuffixes: false,
+    cookies: [
+      { key: "li_at", value: "SYNTH-SESSION", domain: "linkedin.com", path: "/", hostOnly: false },
+    ],
+  },
   cookiesUpdatedAt: null,
   lastSyncAt: null,
 } as unknown as AccountRecord;
@@ -211,6 +270,15 @@ export function checkProxied(o: PathOutcome): string[] {
       problems.push(`CONNECT to ${c.target}, expected ${o.expectedTarget}`);
     if (c.auth !== EXPECTED_AUTH) problems.push(`wrong Proxy-Authorization: ${c.auth}`);
   }
+  return problems;
+}
+
+/** Problems when the environment's NO_PROXY would exempt the target (empty = pass). */
+export function checkNoProxyRefused(o: PathOutcome): string[] {
+  const problems: string[] = [];
+  if (o.directHits > 0) problems.push(`${o.directHits} direct connection(s) made via NO_PROXY`);
+  if (o.connects.length > 0) problems.push("a request was sent although it should be refused");
+  if (!o.error?.includes("NO_PROXY")) problems.push(`error does not explain NO_PROXY: ${o.error}`);
   return problems;
 }
 

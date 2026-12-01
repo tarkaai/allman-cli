@@ -218,12 +218,23 @@ export class LinkedInApiClient {
   }
 
   /**
-   * Axios config fragment that sends a request over this account's network
-   * path. Spread it into EVERY axios call made with this account's cookies —
-   * a call without it leaves the session exposed on the machine's own IP.
+   * Axios config fragment that sends a request to `url` over this account's
+   * network path. Spread it into EVERY axios call made with this account's
+   * cookies — a call without it leaves the session exposed on the machine's
+   * own IP. Throws (ProxyError) rather than return a config that the
+   * environment would cause to bypass the proxy.
    */
-  transportConfig(): Pick<AxiosRequestConfig, "httpsAgent" | "httpAgent" | "proxy"> {
-    return proxyTransport(this.proxy);
+  transportConfig(url: string): Pick<AxiosRequestConfig, "httpsAgent" | "httpAgent" | "proxy"> {
+    return proxyTransport(this.proxy, url);
+  }
+
+  /** transportConfig for request(): proxy refusals become LinkedInError. */
+  private requestTransport(url: string): ReturnType<LinkedInApiClient["transportConfig"]> {
+    try {
+      return this.transportConfig(url);
+    } catch (err) {
+      throw new LinkedInError((err as Error).message, "PROXY_ERROR");
+    }
   }
 
   /**
@@ -235,9 +246,13 @@ export class LinkedInApiClient {
     return this.proxy ? proxyFailure(this.proxy, err) : err;
   }
 
-  /** A proxy-originated HTTP status (407) on a raw axios call, or null. */
-  transportStatusError(status: number): Error | null {
-    return this.proxy ? proxyStatusFailure(this.proxy, status) : null;
+  /**
+   * For an error status on a raw axios call: the error to throw if it was the
+   * account proxy that answered (refused tunnel, bad credentials) rather than
+   * LinkedIn — otherwise null. Never a cost on success or without a proxy.
+   */
+  async transportStatusError(status: number, url: string): Promise<Error | null> {
+    return this.proxy ? proxyStatusFailure(this.proxy, status, url) : null;
   }
 
   /** Return a copy of the current cookie jar (for inspection). */
@@ -276,7 +291,7 @@ export class LinkedInApiClient {
       // login redirect when cookies expire)
       maxRedirects: 0,
       validateStatus: (status) => status < 400,
-      ...this.transportConfig(),
+      ...this.requestTransport(options.url),
     };
 
     let response: AxiosResponse;
@@ -298,7 +313,8 @@ export class LinkedInApiClient {
     }
 
     if (this.proxy) {
-      const proxyErr = proxyStatusFailure(this.proxy, response.status);
+      // Before reading an error status as LinkedIn's, rule out the proxy.
+      const proxyErr = await proxyStatusFailure(this.proxy, response.status, options.url);
       if (proxyErr) throw new LinkedInError(proxyErr.message, "PROXY_ERROR", response.status);
     }
 

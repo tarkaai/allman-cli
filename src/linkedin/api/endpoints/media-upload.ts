@@ -118,11 +118,11 @@ export async function uploadBytes(
     maxBodyLength: Number.POSITIVE_INFINITY,
     timeout: 120_000,
     validateStatus: () => true,
-    ...client.transportConfig(),
+    ...client.transportConfig(slot.singleUploadUrl),
   }).catch((err: unknown) => {
     throw client.transportError(err);
   });
-  const proxyErr = client.transportStatusError(response.status);
+  const proxyErr = await client.transportStatusError(response.status, slot.singleUploadUrl);
   if (proxyErr) throw proxyErr;
   if (response.status < 200 || response.status >= 300) {
     throw new Error(`LinkedIn media upload failed: HTTP ${response.status}`);

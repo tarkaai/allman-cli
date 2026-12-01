@@ -27,6 +27,10 @@ class FakeBrowser {
   tabs = new Map<string, string>([["preexisting", "about:blank"]]);
   calls: Array<{ method: string; params: Record<string, unknown>; sessionId?: string }> = [];
   socketClosed = false;
+  /** Stop answering (socket stays open) once this many commands were handled. */
+  silentAfter = Number.POSITIVE_INFINITY;
+  /** What LinkedIn does with /login: a live session is redirected to the feed. */
+  sessionIsLive = false;
   /** Runs after every handled command — lets a test play the human. */
   onCommand: (method: string) => void = () => {};
   private handler: (data: string) => void = () => {};
@@ -54,6 +58,7 @@ class FakeBrowser {
 
   private receive(data: string): void {
     const { id, method, params, sessionId } = JSON.parse(data);
+    if (this.calls.length >= this.silentAfter) return; // half-open: never answers
     this.calls.push({ method, params, sessionId });
     let result: Record<string, unknown> = {};
     switch (method) {
@@ -83,9 +88,14 @@ class FakeBrowser {
       case "Target.closeTarget":
         this.tabs.delete(params.targetId);
         break;
-      case "Page.navigate":
-        this.tabs.set(String(sessionId).replace("session-", ""), params.url);
+      case "Page.navigate": {
+        const redirected =
+          this.sessionIsLive && String(params.url).endsWith("/login")
+            ? "https://www.linkedin.com/feed/"
+            : params.url;
+        this.tabs.set(String(sessionId).replace("session-", ""), redirected);
         break;
+      }
       default:
         this.handler(JSON.stringify({ id, error: { message: `unexpected ${method}` } }));
         return;
@@ -95,6 +105,7 @@ class FakeBrowser {
   }
 
   logIn(tab = "tab-1"): void {
+    this.sessionIsLive = true;
     this.cookies.push(
       { name: "li_at", value: "SYNTH", domain: ".www.linkedin.com", secure: true, httpOnly: true },
       { name: "JSESSIONID", value: '"ajax:42"', domain: ".www.linkedin.com", secure: true },
@@ -104,7 +115,7 @@ class FakeBrowser {
   }
 }
 
-const FAST = { timeoutMs: 400, pollMs: 5, salesnavTimeoutMs: 40 };
+const FAST = { timeoutMs: 400, pollMs: 5, salesnavTimeoutMs: 40, recheckOwnTabMs: 10 };
 const names = (jar: object) =>
   (jar as { cookies: Array<{ key: string }> }).cookies.map((c) => c.key).sort();
 
@@ -144,21 +155,44 @@ describe("runCdpLogin", () => {
     expect(polls).toBeGreaterThanOrEqual(3);
   });
 
-  it("counts a login completed in any tab, not just the one it opened", async () => {
+  it("a login completed in another tab is confirmed through its own tab", async () => {
     browser.onCommand = (method) => {
       if (method === "Target.attachToTarget") browser.logIn("preexisting");
     };
-    expect((await login()).success).toBe(true);
+
+    const result = await login();
+
+    expect(result.success).toBe(true);
+    // it re-opened /login in its own tab; the live session redirected it
+    expect(browser.calls.filter((c) => c.method === "Page.navigate")).toEqual([
+      expect.objectContaining({
+        params: { url: "https://www.linkedin.com/login" },
+        sessionId: "session-tab-1",
+      }),
+    ]);
   });
 
-  it("session cookies alone are not a login — a tab must be on a logged-in page", async () => {
+  it("stale session cookies plus an unrelated LinkedIn tab are not a login", async () => {
+    // e.g. someone's everyday Chrome: old cookies, a profile page left open.
     browser.cookies.push(
       { name: "li_at", value: "STALE", domain: ".www.linkedin.com" },
       { name: "JSESSIONID", value: '"ajax:1"', domain: ".www.linkedin.com" }
     );
-    const result = await login({ timeoutMs: 60 });
+    browser.tabs.set("preexisting", "https://www.linkedin.com/in/someone/");
+    // sessionIsLive stays false: LinkedIn keeps our tab on the login form.
+
+    const result = await login({ timeoutMs: 80 });
+
     expect(result).toMatchObject({ success: false });
     expect(result.error).toMatch(/timed out/);
+  });
+
+  it("session cookies alone are not a login", async () => {
+    browser.cookies.push(
+      { name: "li_at", value: "STALE", domain: ".www.linkedin.com" },
+      { name: "JSESSIONID", value: '"ajax:1"', domain: ".www.linkedin.com" }
+    );
+    expect((await login({ timeoutMs: 60 })).success).toBe(false);
   });
 
   it("a look-alike URL or a non-page target does not count as logged in", async () => {
@@ -169,6 +203,45 @@ describe("runCdpLogin", () => {
       }
     };
     expect((await login({ timeoutMs: 60 })).success).toBe(false);
+  });
+
+  it("never writes cookies into the remote browser", async () => {
+    browser.onCommand = (method) => {
+      if (method === "Target.attachToTarget") browser.logIn();
+    };
+    await login({ salesnav: true });
+    expect(browser.calls.some((c) => /setCookie|clearCookie|deleteCookie/i.test(c.method))).toBe(
+      false
+    );
+  });
+
+  it("only keeps cookies whose domain really is linkedin.com", async () => {
+    browser.onCommand = (method) => {
+      if (method === "Target.attachToTarget") {
+        browser.logIn();
+        browser.cookies.push({ name: "evil", value: "x", domain: ".notlinkedin.com" });
+        browser.cookies.push({ name: "evil2", value: "x", domain: "linkedin.com.evil.example" });
+      }
+    };
+    expect(names((await login()).cookieJar)).toEqual(["JSESSIONID", "li_at"]);
+  });
+
+  it("a browser that stops answering fails the login instead of hanging it", async () => {
+    browser.silentAfter = 4; // answers createTarget/attach and one poll, then nothing
+    const started = Date.now();
+
+    const result = await login({ timeoutMs: 60_000, callTimeoutMs: 50 });
+
+    expect(result).toMatchObject({ success: false });
+    expect(result.error).toMatch(/did not answer .* within 50ms/);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(browser.socketClosed).toBe(true);
+  });
+
+  it("a browser that never answers at all fails just as fast", async () => {
+    browser.silentAfter = 0;
+    const result = await login({ timeoutMs: 60_000, callTimeoutMs: 50 });
+    expect(result.error).toMatch(/did not answer Target\.createTarget/);
   });
 
   it("leaves the remote browser running: closes only its own tab, then detaches", async () => {
@@ -192,30 +265,6 @@ describe("runCdpLogin", () => {
     expect(browser.socketClosed).toBe(true);
   });
 
-  it("offers the account's existing unexpired LinkedIn cookies to the remote browser", async () => {
-    await login({
-      timeoutMs: 30,
-      existingCookieJar: {
-        cookies: [
-          { key: "bcookie", value: "keep", domain: "linkedin.com", path: "/", secure: true },
-          { key: "old", value: "x", domain: "linkedin.com", expires: "2001-01-01T00:00:00.000Z" },
-          { key: "foreign", value: "x", domain: "example.com" },
-        ],
-      },
-    });
-    const injected = browser.calls.find((c) => c.method === "Storage.setCookies")?.params.cookies;
-    expect(injected).toEqual([
-      {
-        name: "bcookie",
-        value: "keep",
-        domain: ".linkedin.com",
-        path: "/",
-        secure: true,
-        httpOnly: false,
-      },
-    ]);
-  });
-
   it("captures the Sales Navigator seat by visiting /sales/ in its own tab", async () => {
     browser.onCommand = (method) => {
       if (method === "Target.attachToTarget") browser.logIn();
@@ -229,6 +278,16 @@ describe("runCdpLogin", () => {
     const nav = browser.calls.find((c) => c.method === "Page.navigate");
     expect(nav?.params.url).toContain("linkedin.com/sales/");
     expect(nav?.sessionId).toBe("session-tab-1");
+  });
+
+  it("a failure during the optional Sales Navigator step does not lose the login", async () => {
+    browser.onCommand = (method) => {
+      if (method === "Target.attachToTarget") browser.logIn();
+      if (method === "Page.navigate") browser.silentAfter = browser.calls.length; // dies here
+    };
+    const result = await login({ salesnav: true, callTimeoutMs: 40 });
+    expect(result.success).toBe(true);
+    expect(names(result.cookieJar)).toEqual(["JSESSIONID", "li_at"]);
   });
 
   it("an account without a Sales Navigator seat still logs in", async () => {
@@ -288,10 +347,23 @@ describe("CDP endpoint handling", () => {
     );
   });
 
-  it("redactEndpoint drops the query string, where API keys live", () => {
-    expect(redactEndpoint("wss://connect.example/path?apiKey=SECRET")).toBe(
-      "wss://connect.example/path?…"
+  it("carries a token on an http endpoint over to the WebSocket URL", async () => {
+    const fetchJson = vi.fn().mockResolvedValue({
+      webSocketDebuggerUrl: "ws://0.0.0.0:3000/devtools/browser/abc",
+    });
+    expect(await resolveWsEndpoint("https://cdp.example?token=T", fetchJson)).toBe(
+      "wss://cdp.example/devtools/browser/abc?token=T"
     );
+  });
+
+  it("redactEndpoint prints only scheme and host — keys live in the query or the path", () => {
+    expect(redactEndpoint("wss://connect.example/path?apiKey=SECRET")).toBe(
+      "wss://connect.example/…"
+    );
+    expect(redactEndpoint("wss://connect.example/session/TOKEN123")).toBe(
+      "wss://connect.example/…"
+    );
+    expect(redactEndpoint("http://127.0.0.1:9222")).toBe("http://127.0.0.1:9222");
     expect(redactEndpoint("not a url")).toBe("<remote browser>");
   });
 });

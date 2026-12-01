@@ -133,9 +133,10 @@ account's cookies. The rules, enforced by `tests/unit/proxy-transport.test.ts`:
 
 - All of it lives in `linkedin/api/proxy.ts`. `LinkedInApiClient.request()` applies
   it automatically; any **raw** axios call made with the account's jar must spread
-  `...client.transportConfig()` and map failures with `client.transportError(err)`
-  (see `media.ts`, `media-upload.ts`, `sse-client.ts`, `queryid-capture.ts`).
-  Don't use global `fetch` for LinkedIn traffic. Every `chromium.launch` passes
+  `...client.transportConfig(url)` (see `media.ts`, `media-upload.ts`, `sse-client.ts`,
+  `queryid-capture.ts`), and should map failures with `client.transportError(err)` and
+  error statuses with `await client.transportStatusError(status, url)`. Don't use
+  global `fetch` for LinkedIn traffic. Every `chromium.launch` passes
   `toPlaywrightProxy(...)`. Structural guard tests fail on a call site that forgets.
 - No direct fallback, ever: a proxied request that can't use the proxy throws
   `PROXY_ERROR` naming `host:port` (never the credentials).
@@ -143,8 +144,18 @@ account's cookies. The rules, enforced by `tests/unit/proxy-transport.test.ts`:
   `agent.proxy`, so a `tunnel` agent silently went direct in the shipped binary
   while passing on Node. vitest runs on Node — the proxy scenarios therefore run
   again in a Bun subprocess (`bun scripts/proxy-smoke.ts`). Keep both.
+- **`NO_PROXY`**: Bun applies it to the target host even with an explicit proxy, and
+  snapshots it at startup (deleting it from `process.env` does nothing). So
+  `transportConfig(url)` *throws* when NO_PROXY covers the host (`assertNotBypassed`).
+  That is why it takes the URL.
+- **Who answered?** A proxy that refuses CONNECT (403/429/502/407) hands its status
+  back as if it were LinkedIn's. On an error status `proxyStatusFailure` re-asks the
+  proxy over a plain socket (`probeProxyConnect`); a non-2xx reply → `PROXY_ERROR`,
+  not "session expired" / "rate limited".
 - `login --proxy` merges into `config.json` (never replace the file: rate limits and
   the git remote live there); `--no-proxy` removes it.
+- `login` can't know the account (hence its proxy) before the session exists. In a
+  store with any proxied account it refuses to run without `--account`.
 
 ### Login flows (browser-agnostic)
 `login` only needs a cookie jar, so `commands/login.ts` talks to a `LoginFlow`
@@ -154,12 +165,17 @@ account's cookies. The rules, enforced by `tests/unit/proxy-transport.test.ts`:
 - `remote` (`--cdp-url` / `ALLMAN_CDP_URL`) — `cdp-login.ts`, a ~10-method raw CDP
   client over the platform `WebSocket`. No Playwright: `connectOverCDP` does not work
   on Bun (its bundled `ws` never finishes the handshake). Works with any CDP endpoint
-  (hosted providers, `--remote-debugging-port`). Closes only its own tab; never
-  `Browser.close`. The account proxy is not applied — the provider owns that network path.
+  (hosted providers, `--remote-debugging-port`). Read-only on the browser's cookies
+  (never `Storage.setCookies` — it may be someone's everyday Chrome). "Logged in" means
+  session cookies AND its *own* tab on a logged-in page; every CDP call has a timeout.
+  Closes only its own tab; never `Browser.close`. The account proxy is not applied —
+  the provider owns that network path.
 - `cookies` (`--cookies <file|->`) — `cookie-import.ts`, no browser at all.
 
 Remote and cookie flows return no profile; `login.ts` identifies the session through
-the API (`getMyProfile`). A new flow = another `LoginFlow` from `selectLoginFlow`.
+the API (`getMyProfile`), and for those flows an unidentified session is never saved
+(no "assume it's the named account" fallback — that is local-flow only).
+A new flow = another `LoginFlow` from `selectLoginFlow`.
 
 ### Rate limiting
 Outbound message sends are rate-limited per account. Default: 3000ms between sends.

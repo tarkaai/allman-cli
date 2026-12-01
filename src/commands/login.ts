@@ -69,6 +69,24 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
     effectiveProxy = (await store.accounts.readConfig(existingProfileId)).proxy;
   }
 
+  // Without --account or --proxy we cannot know which account is logging in
+  // until after its session has been used for an identity lookup — which would
+  // go out directly. If this store has proxied accounts, that could be one of
+  // them, so ask instead of guessing.
+  if (!effectiveProxy && !removeProxy && !options.account) {
+    const proxied = await proxiedAccounts(store);
+    if (proxied.length > 0) {
+      output.error(
+        `This store has ${proxied.length === 1 ? "an account" : "accounts"} with a saved proxy ` +
+          `(${proxied.join(", ")}). Say which account you are logging in to so its proxy is used ` +
+          "from the first request: `allman login --account <slug>`. For a new account, pass " +
+          "`--account <new-name>` (add `--proxy <host:port>` to give it a proxy).",
+        1
+      );
+      return;
+    }
+  }
+
   let flow: LoginFlow;
   try {
     flow = selectLoginFlow({
@@ -133,7 +151,14 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
         ? "Identifying the imported session via the API..."
         : "Browser didn't expose the profile ID — identifying the session via the API..."
     );
-    const me = await getMyProfile(tempClient());
+    let me: Awaited<ReturnType<typeof getMyProfile>>;
+    try {
+      me = await getMyProfile(tempClient());
+    } catch (err) {
+      // The proxy failed; nothing was learned about the session. Don't guess.
+      output.error(`Login failed: ${(err as Error).message}`, 1);
+      return;
+    }
     if (me) {
       profileId = me.urn.replace("urn:li:fsd_profile:", "");
       if (!profileSlug && me.publicIdentifier) profileSlug = me.publicIdentifier;
@@ -155,6 +180,20 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
       `The browser session belongs to "${profileSlug}", not to the existing account ` +
         `"${options.account}" (${existingSlug}). Nothing was written — log in again without ` +
         `--account, or with the account that matches.`,
+      1
+    );
+    return;
+  }
+  // The cookie and remote flows carry no identity of their own: if LinkedIn
+  // would not say whose session this is, filing it under the named account
+  // would be a guess (the cookies may be someone else's, or expired).
+  if (!profileId && existingProfileId && flow.name !== "local") {
+    output.error(
+      `LinkedIn did not confirm who this session belongs to, so it was not saved to ` +
+        `"${options.account}". The cookies may be expired or belong to another account.` +
+        (effectiveProxy
+          ? ` (The lookup went through the account proxy ${describeProxy(effectiveProxy)}.)`
+          : ""),
       1
     );
     return;
@@ -210,13 +249,13 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
     const { proxy: _removed, ...rest } = savedConfig;
     await store.accounts.writeConfig(profileId, rest);
     output.info("Proxy removed — this account now connects directly.");
-  } else if (savedConfig.proxy && !effectiveProxy && flow.usesAccountProxy) {
-    // Logged in without naming the account, so its saved proxy wasn't known
-    // until now: the browser session came from this machine's own IP.
+  } else if (savedConfig.proxy && !effectiveProxy) {
+    // --account named a different (unproxied or new) account than the one the
+    // session turned out to belong to, so this login ran without its proxy.
     output.warn(
-      `This account has a saved proxy (${describeProxy(savedConfig.proxy)}) but the login browser ` +
-        "did not use it. Pass --account <slug> when re-authenticating so the browser goes " +
-        "through the proxy too."
+      `This account has a saved proxy (${describeProxy(savedConfig.proxy)}) but this login did not ` +
+        `use it${flow.usesAccountProxy ? " (login browser and identity lookup went direct)" : " (the identity lookup went direct)"}. ` +
+        "Pass this account's own slug to --account when re-authenticating."
     );
   }
 
@@ -265,6 +304,16 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
     if (slug) output.info(`  Slug:       ${slug}`);
     output.info(`  Store:      ${storePath}`);
   }
+}
+
+/** Slugs (or ids) of accounts in the store that have a saved proxy. */
+async function proxiedAccounts(store: Store): Promise<string[]> {
+  const names: string[] = [];
+  for (const id of await store.accounts.list()) {
+    if (!(await store.accounts.readConfig(id)).proxy) continue;
+    names.push((await store.accounts.readAuth(id))?.profileSlug ?? id);
+  }
+  return names;
 }
 
 /**

@@ -112,9 +112,9 @@ some-tool-that-prints-cookies | allman login --cookies -
 
 On success, writes `AUTH.json` and `COOKIES.json` to the store and creates a slug symlink for the account. The remote and cookie flows don't scrape a profile; the account is identified through the API after the session is captured.
 
-**Remote browser (`--cdp-url`).** Create a browser session with your provider and pass its CDP connect URL (`ws://`, `wss://`, or an `http(s)://` debugging endpoint). The CLI opens a tab on the LinkedIn login page, waits (5 minutes by default, `LOGIN_TIMEOUT_MS`) until a tab in that browser is logged in, reads the LinkedIn cookies, closes only its own tab, and detaches — it never shuts the browser down. It speaks raw CDP, so no Playwright or local Chromium is required. Connect URLs usually embed an API key; the CLI never prints the query string. `ALLMAN_CDP_URL` sets the endpoint without a flag.
+**Remote browser (`--cdp-url`).** Create a browser session with your provider and pass its CDP connect URL (`ws://`, `wss://`, or an `http(s)://` debugging endpoint). The CLI opens a tab on the LinkedIn login page, waits (5 minutes by default, `LOGIN_TIMEOUT_MS`) until that tab is on a logged-in LinkedIn page, reads the LinkedIn cookies, closes only its own tab, and detaches — it never shuts the browser down. If you log in in a different tab, it re-checks through its own. It only reads cookies from the remote browser and never writes any, so an existing session there is left alone. It speaks raw CDP, so no Playwright or local Chromium is required. Connect URLs usually embed an API key; the CLI prints only the scheme and host. `ALLMAN_CDP_URL` sets the endpoint without a flag.
 
-**Cookie import (`--cookies`).** Accepts, auto-detected: a JSON cookie array (Playwright, Puppeteer, CDP, browser-extension exports), a Playwright `storageState` / tough-cookie object with a `cookies` array, a Netscape `cookies.txt`, or a raw `Cookie:` header value. Only `linkedin.com` cookies are kept; an unexpired `li_at` and `JSESSIONID` are required. Use `-` to read from stdin. This is the escape hatch for browsers that don't speak CDP (Firefox, Safari) and for login automation you run yourself.
+**Cookie import (`--cookies`).** Accepts, auto-detected: a JSON cookie array (Playwright, Puppeteer, CDP, browser-extension exports), a Playwright `storageState` / tough-cookie object with a `cookies` array, a Netscape `cookies.txt`, or a raw `Cookie:` header value. Only `linkedin.com` cookies are kept; an unexpired `li_at` and `JSESSIONID` are required. Use `-` to read from stdin. If LinkedIn does not confirm who the session belongs to, nothing is saved. This is the escape hatch for browsers that don't speak CDP (Firefox, Safari) and for login automation you run yourself.
 
 **Options:**
 
@@ -960,16 +960,17 @@ A proxy is configured **per account** (`allman login --proxy …`, stored in tha
 | Attachment download | `media`, `sync` | Yes |
 | Attachment upload | `send --audio` / `--file` | Yes |
 | Login browser — local | `login` | Yes — Chromium is launched through the proxy |
-| Identity lookups during login | `login` (all flows) | Yes |
+| Identity lookups during login | `login` (all flows) | Yes, when the account is known up front (`--account` or `--proxy`) — see the note below |
 | Headless queryId discovery | `connections-of` on the flagship backend | Yes — both the headless browser and the bundle fetch |
 | Login browser — remote | `login --cdp-url` | **No** — a remote browser's network path belongs to its provider. Configure the same proxy there. The CLI warns when an account proxy is set. |
 | Cookie import | `login --cookies` | n/a — makes no browser traffic; the identity lookup that follows is proxied |
 
 Notes:
 
-- Only HTTP proxies (`CONNECT` tunnelling) are supported; SOCKS is not. TLS to LinkedIn is verified end-to-end through the tunnel, so the proxy cannot read the session.
-- When re-authenticating a proxied account, pass `--account <slug>` so the login browser can pick up the saved proxy. Without it the CLI doesn't know which account is logging in until afterwards, and warns that the browser went direct.
-- `HTTP_PROXY` / `HTTPS_PROXY` environment variables do not override or stack on top of an account proxy.
+- Only HTTP proxies (`CONNECT` tunnelling) are supported; SOCKS is not. TLS to LinkedIn is verified end-to-end through the tunnel, so the proxy cannot read the session. A TLS-intercepting proxy will therefore fail.
+- **Name the account when logging in.** Until a login finishes the CLI can't tell which account it is, so it can't know which proxy applies. If the store has any account with a saved proxy, `allman login` without `--account` is refused; use `--account <slug>` (an existing account's proxy is then used for the browser and the identity lookup), or `--account <new-name>` for a new account. If the session turns out to belong to a different, proxied account than the one named, the CLI warns that this login ran without that proxy.
+- **`NO_PROXY` is refused, not obeyed.** If `NO_PROXY` / `no_proxy` in the environment covers the LinkedIn host (`*`, `linkedin.com`, `.linkedin.com`, …), requests for a proxied account are not sent and the error says why. The runtime would otherwise route them around the proxy. `HTTP_PROXY` / `HTTPS_PROXY` do not override or stack on top of an account proxy.
+- When the proxy itself refuses a connection (blocked destination, quota, bad credentials), the error says the proxy refused it — it is not reported as an expired LinkedIn session or a LinkedIn rate limit.
 - `allman login --no-proxy --account <slug>` removes it. `allman status` shows the proxy host and port (never credentials).
 - The proxy username and password are stored in `config.json`, which is committed to the store's git repo — keep that repo private.
 

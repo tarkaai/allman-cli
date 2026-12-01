@@ -77,12 +77,7 @@ export function selectLoginFlow(options: LoginFlowOptions): LoginFlow {
       usesAccountProxy: false,
       run: async () => {
         const { runCdpLogin } = await import("./cdp-login.js");
-        return runCdpLogin({
-          cdpUrl,
-          proxy: options.proxy,
-          existingCookieJar: options.existingCookieJar,
-          salesnav: options.salesnav,
-        });
+        return runCdpLogin({ cdpUrl, proxy: options.proxy, salesnav: options.salesnav });
       },
     };
   }

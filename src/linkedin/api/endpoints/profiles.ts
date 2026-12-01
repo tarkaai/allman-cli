@@ -228,7 +228,10 @@ export async function getMyProfile(client: LinkedInApiClient): Promise<MyProfile
       firstName: typeof mini?.firstName === "string" ? mini.firstName : null,
       lastName: typeof mini?.lastName === "string" ? mini.lastName : null,
     };
-  } catch {
+  } catch (err) {
+    // A proxy failure is not "LinkedIn doesn't know who this is" — callers
+    // must not go on to guess an identity because the proxy was down.
+    if ((err as { code?: string } | null)?.code === "PROXY_ERROR") throw err;
     return null;
   }
 }

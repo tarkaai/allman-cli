@@ -154,9 +154,10 @@ export class SseClient {
 
     output.debug("SSE: connecting to LinkedIn realtime stream");
 
+    const streamUrl = `${this.options.origin ?? DEFAULT_ORIGIN}${SSE_PATH}`;
     const response = await axios({
       method: "GET",
-      url: `${this.options.origin ?? DEFAULT_ORIGIN}${SSE_PATH}`,
+      url: streamUrl,
       params: { rc: "1" },
       headers: {
         accept: "text/event-stream",
@@ -185,13 +186,13 @@ export class SseClient {
       timeout: 0, // no timeout for SSE
       maxRedirects: 0,
       validateStatus: () => true,
-      ...this.apiClient.transportConfig(),
+      ...this.apiClient.transportConfig(streamUrl),
     }).catch((err: unknown) => {
       // Never fall back to a direct connection: surface the proxy by name.
       throw this.apiClient.transportError(err);
     });
 
-    const proxyErr = this.apiClient.transportStatusError(response.status);
+    const proxyErr = await this.apiClient.transportStatusError(response.status, streamUrl);
     if (proxyErr) throw proxyErr;
 
     if (response.status === 401 || response.status === 302) {
@@ -413,9 +414,10 @@ export class SseClient {
     const csrfToken = (await getCsrfToken(jar)) ?? "";
     const cookieHeader = await buildCookieHeader(jar);
 
+    const heartbeatUrl = `${this.options.origin ?? DEFAULT_ORIGIN}${HEARTBEAT_PATH}`;
     await axios
       .post(
-        `${this.options.origin ?? DEFAULT_ORIGIN}${HEARTBEAT_PATH}`,
+        heartbeatUrl,
         {
           action: "sendHeartbeat",
           isFirstHeartbeat: isFirst,
@@ -433,7 +435,7 @@ export class SseClient {
             cookie: cookieHeader,
             "content-type": "application/json",
           },
-          ...this.apiClient.transportConfig(),
+          ...this.apiClient.transportConfig(heartbeatUrl),
         }
       )
       .catch((err: unknown) => {

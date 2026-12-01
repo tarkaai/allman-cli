@@ -23,6 +23,7 @@
  * by tests/unit/proxy-transport.test.ts and scripts/proxy-smoke.ts (Bun).
  */
 
+import { connect } from "node:net";
 import type { AxiosRequestConfig } from "axios";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import type { ProxyConfig } from "../../store/types.js";
@@ -55,12 +56,28 @@ export function parseProxySpec(spec: string): ProxyConfig {
         `Unsupported proxy scheme "${url.protocol.replace(":", "")}" — only HTTP (CONNECT) proxies are supported.`
       );
     }
-    if (!url.port) throw new Error(`Invalid proxy: missing port. ${PROXY_FORMAT_HELP}`);
+    if ((url.pathname && url.pathname !== "/") || url.search || url.hash) {
+      throw new Error(`Invalid proxy URL: a path or query is not supported. ${PROXY_FORMAT_HELP}`);
+    }
+    // `new URL` drops an explicit default port ("http://host:80" → port ""),
+    // so an http proxy URL without a visible port means 80.
+    const explicitPort = /:(\d+)\/?$/.exec(raw)?.[1];
+    if (!url.port && !explicitPort) {
+      throw new Error(`Invalid proxy: missing port. ${PROXY_FORMAT_HELP}`);
+    }
+    let username: string | undefined;
+    let password: string | undefined;
+    try {
+      username = url.username ? decodeURIComponent(url.username) : undefined;
+      password = url.password ? decodeURIComponent(url.password) : undefined;
+    } catch {
+      throw new Error("Invalid proxy URL: credentials are not valid percent-encoding.");
+    }
     return build(
       url.hostname.replace(/^\[|\]$/g, ""),
-      url.port,
-      url.username ? decodeURIComponent(url.username) : undefined,
-      url.password ? decodeURIComponent(url.password) : undefined
+      url.port || explicitPort || "",
+      username,
+      password
     );
   }
 
@@ -130,14 +147,83 @@ export function proxyUrl(proxy: ProxyConfig): string {
 /**
  * Axios config fragment that routes a request through the account proxy.
  * Returns `{}` when the account has no proxy, so call sites can always spread
- * it. Call sites use `LinkedInApiClient.transportConfig()`, which wraps this.
+ * it. Call sites use `LinkedInApiClient.transportConfig(url)`, which wraps this.
+ *
+ * Throws ProxyError instead of returning a config if the environment would
+ * make the runtime bypass the proxy for `requestUrl`.
  */
 export function proxyTransport(
-  proxy: ProxyConfig | undefined
+  proxy: ProxyConfig | undefined,
+  requestUrl: string
 ): Pick<AxiosRequestConfig, "httpsAgent" | "httpAgent" | "proxy"> {
   if (!proxy) return {};
+  assertNotBypassed(proxy, requestUrl);
   const agent = new HttpsProxyAgent(proxyUrl(proxy));
   return { httpsAgent: agent, httpAgent: agent, proxy: false };
+}
+
+/**
+ * Would the environment's NO_PROXY exempt `host` from proxying?
+ *
+ * Bun applies NO_PROXY / no_proxy to the target host inside its own HTTP layer
+ * — even when the request carries an explicit proxy agent, or its native
+ * fetch is given a proxy option — and it snapshots the variable at startup, so it
+ * cannot be cleared from inside the process. `NO_PROXY=*` (or `.linkedin.com`)
+ * therefore sent a proxied account's cookies straight from the machine's IP
+ * with nothing to show for it. We can't stop Bun doing that, so we refuse to
+ * make the request at all (see `assertNotBypassed`).
+ *
+ * Returns the matching entry, or null. Deliberately errs towards "matches".
+ */
+export function noProxyMatch(
+  host: string,
+  env: Record<string, string | undefined> = process.env
+): string | null {
+  const target = host.replace(/^\[|\]$/g, "").toLowerCase();
+  const isIp = /^[\d.]+$/.test(target) || target.includes(":");
+  for (const raw of `${env.NO_PROXY ?? ""},${env.no_proxy ?? ""}`.split(",")) {
+    const entry = raw.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === "*") return raw.trim();
+    // CIDR / IP entries can only concern IP-literal targets; treat as a match there.
+    if (entry.includes("/")) {
+      if (isIp) return raw.trim();
+      continue;
+    }
+    const name = entry
+      .replace(/^\*?\./, "")
+      .replace(/^\[|\]$/g, "")
+      .replace(/\]?:\d+$/, "");
+    if (!name) continue;
+    if (target === name || target.endsWith(`.${name}`)) return raw.trim();
+  }
+  return null;
+}
+
+/**
+ * Refuse a proxied request that the environment would route around the proxy.
+ * Fails closed on every runtime, so behaviour does not depend on whether the
+ * runtime happens to honour NO_PROXY.
+ */
+export function assertNotBypassed(
+  proxy: ProxyConfig,
+  requestUrl: string,
+  env: Record<string, string | undefined> = process.env
+): void {
+  let host = "www.linkedin.com";
+  try {
+    host = new URL(requestUrl).hostname;
+  } catch {
+    // relative URL — LinkedIn default
+  }
+  const entry = noProxyMatch(host, env);
+  if (entry) {
+    throw new ProxyError(
+      `The NO_PROXY environment variable ("${entry}") exempts ${host} from proxying, which would send ` +
+        `this account's traffic around its proxy ${describeProxy(proxy)}. Request not sent. ` +
+        "Unset NO_PROXY / no_proxy (or remove that entry) and try again."
+    );
+  }
 }
 
 /** Playwright `launch({ proxy })` / `newContext({ proxy })` settings. */
@@ -179,16 +265,88 @@ export function proxyFailure(proxy: ProxyConfig, err: unknown): ProxyError {
 }
 
 /**
- * A proxied request got an HTTP status that came from the proxy's CONNECT
- * handling rather than from LinkedIn. 407 is unambiguous. Returns null for
- * anything that should be treated as a normal LinkedIn response.
+ * Ask the proxy directly whether it will open a tunnel to `host:port`, and
+ * return the HTTP status of its CONNECT reply (null if it could not be asked).
+ *
+ * Why: when a proxy refuses a tunnel (403 "destination blocked", 429 quota,
+ * 502 upstream down, 407 bad credentials) the HTTP client hands that status
+ * back as if it were the response. Read naively it becomes "LinkedIn session
+ * expired — run allman login" or "LinkedIn rate limit hit", sending the user
+ * after the wrong problem. Nothing in the response itself says who answered,
+ * so on an error status we ask the proxy the same question again over a plain
+ * socket: a non-2xx reply means the proxy is the one refusing.
+ *
+ * Only ever called on an error path. It opens (and immediately closes) at
+ * most one tunnel and sends nothing through it.
  */
-export function proxyStatusFailure(proxy: ProxyConfig, status: number): ProxyError | null {
-  if (status === 407) {
+export function probeProxyConnect(
+  proxy: ProxyConfig,
+  host: string,
+  port: number,
+  timeoutMs = 5000
+): Promise<number | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let buffer = "";
+    const socket = connect({ host: proxy.host, port: proxy.port });
+    const finish = (status: number | null) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(status);
+    };
+    socket.setTimeout(timeoutMs, () => finish(null));
+    socket.on("error", () => finish(null));
+    socket.on("close", () => finish(null));
+    socket.on("connect", () => {
+      const target = `${host.includes(":") ? `[${host}]` : host}:${port}`;
+      const auth =
+        proxy.username && proxy.password
+          ? `Proxy-Authorization: Basic ${Buffer.from(`${proxy.username}:${proxy.password}`).toString("base64")}\r\n`
+          : "";
+      socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${auth}\r\n`);
+    });
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString("latin1");
+      const match = /^HTTP\/\d\.\d (\d{3})/.exec(buffer);
+      if (match) finish(Number.parseInt(match[1] as string, 10));
+      else if (buffer.length > 64) finish(null);
+    });
+  });
+}
+
+/**
+ * Decide whether an error status on a proxied request came from the proxy
+ * rather than from LinkedIn. Returns the error to throw, or null when the
+ * proxy is tunnelling fine and the status is genuinely LinkedIn's.
+ */
+export async function proxyStatusFailure(
+  proxy: ProxyConfig,
+  status: number,
+  requestUrl: string,
+  probe: typeof probeProxyConnect = probeProxyConnect
+): Promise<ProxyError | null> {
+  if (status < 300 || status === 304) return null;
+  let host = "www.linkedin.com";
+  let port = 443;
+  try {
+    const url = new URL(requestUrl);
+    host = url.hostname.replace(/^\[|\]$/g, "");
+    port = url.port ? Number.parseInt(url.port, 10) : url.protocol === "http:" ? 80 : 443;
+  } catch {
+    // relative URL — LinkedIn default
+  }
+  const proxyStatus = status === 407 ? 407 : await probe(proxy, host, port);
+  if (proxyStatus === null || (proxyStatus >= 200 && proxyStatus < 300)) return null;
+  if (proxyStatus === 407) {
     return new ProxyError(
       `The account proxy ${describeProxy(proxy)} rejected the credentials (HTTP 407). ` +
         "Not retried over a direct connection. Update them with `allman login --proxy <host:port:user:pass>`."
     );
   }
-  return null;
+  return new ProxyError(
+    `The account proxy ${describeProxy(proxy)} refused to connect to ${host} (HTTP ${proxyStatus}) — ` +
+      "this response came from the proxy, not from LinkedIn, so your LinkedIn session is not the problem. " +
+      "Not retried over a direct connection. Check the proxy's allow-list, quota and status."
+  );
 }

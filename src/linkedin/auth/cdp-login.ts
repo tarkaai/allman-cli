@@ -14,8 +14,12 @@
  *     ships on. The platform `WebSocket` works on both Bun and Node ≥ 22.
  *
  * Only a handful of CDP methods are used, all browser-level or flat-session:
- *   Storage.setCookies / Storage.getCookies, Target.createTarget /
- *   attachToTarget / getTargets / closeTarget, Page.navigate.
+ *   Storage.getCookies, Target.createTarget / attachToTarget / getTargets /
+ *   closeTarget, Page.navigate.
+ *
+ * It only READS the remote browser's cookies. It never writes any: the browser
+ * may be someone's everyday Chrome, and replacing its LinkedIn session with a
+ * stored one would both log them out and make a stale session look fresh.
  *
  * The remote browser's network path belongs to its provider: the account
  * proxy is NOT applied here. Configure the same proxy with the provider so
@@ -36,6 +40,15 @@ import type { AuthResult } from "./playwright-auth.js";
 const LOGIN_URL = "https://www.linkedin.com/login";
 const SALESNAV_URL = "https://www.linkedin.com/sales/?trk=d_flagship3_nav";
 const LOGGED_IN_URL = /^https:\/\/([a-z0-9-]+\.)?linkedin\.com\/(feed|in\/|messaging|sales\/)/;
+/** Any single CDP call (or the WebSocket handshake) taking longer than this is a dead browser. */
+const DEFAULT_CALL_TIMEOUT_MS = 15_000;
+/** How often to re-check our own tab when the user appears to have logged in elsewhere. */
+const RECHECK_OWN_TAB_MS = 5_000;
+
+function isLinkedInDomain(domain: string | undefined): boolean {
+  const d = (domain ?? "").replace(/^\./, "").toLowerCase();
+  return d === "linkedin.com" || d.endsWith(".linkedin.com");
+}
 const SALESNAV_SEAT_COOKIE = "li_a";
 
 // ---------------------------------------------------------------------------
@@ -60,6 +73,10 @@ interface PlatformWebSocket {
 
 const connectPlatformWebSocket: CdpConnect = (wsUrl) =>
   new Promise((resolve, reject) => {
+    const handshakeTimer = setTimeout(
+      () => reject(new Error("timed out opening the WebSocket")),
+      DEFAULT_CALL_TIMEOUT_MS
+    );
     const Ctor = (globalThis as { WebSocket?: new (url: string) => PlatformWebSocket }).WebSocket;
     if (!Ctor) {
       reject(new Error("this runtime has no WebSocket (needs Bun, or Node 22+)"));
@@ -69,6 +86,7 @@ const connectPlatformWebSocket: CdpConnect = (wsUrl) =>
     let opened = false;
     ws.addEventListener("open", () => {
       opened = true;
+      clearTimeout(handshakeTimer);
       resolve({
         send: (data) => ws.send(data),
         close: () => ws.close(),
@@ -78,9 +96,11 @@ const connectPlatformWebSocket: CdpConnect = (wsUrl) =>
       });
     });
     ws.addEventListener("error", () => {
+      clearTimeout(handshakeTimer);
       if (!opened) reject(new Error("WebSocket connection failed"));
     });
     ws.addEventListener("close", () => {
+      clearTimeout(handshakeTimer);
       if (!opened) reject(new Error("WebSocket closed before it opened"));
     });
   });
@@ -94,7 +114,10 @@ class CdpSession {
   >();
   closed = false;
 
-  constructor(private readonly socket: CdpSocket) {
+  constructor(
+    private readonly socket: CdpSocket,
+    private readonly callTimeoutMs: number = DEFAULT_CALL_TIMEOUT_MS
+  ) {
     socket.onMessage((data) => {
       let msg: { id?: number; result?: Record<string, unknown>; error?: { message?: string } };
       try {
@@ -126,7 +149,23 @@ class CdpSession {
     if (this.closed) return Promise.reject(new Error("remote browser disconnected"));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      // A socket that stays open but stops answering (half-open connection, a
+      // provider session that expired without a close frame) must not hang
+      // the login forever: every call has its own deadline.
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`remote browser did not answer ${method} within ${this.callTimeoutMs}ms`));
+      }, this.callTimeoutMs);
+      this.pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
       this.socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
     });
   }
@@ -140,11 +179,15 @@ class CdpSession {
 // Endpoint handling
 // ---------------------------------------------------------------------------
 
-/** Connect URLs often embed an API key in the query string — never print it. */
+/**
+ * Connect URLs carry credentials — an API key in the query string, sometimes a
+ * token in the path. Only the scheme and host are ever printed.
+ */
 export function redactEndpoint(url: string): string {
   try {
     const u = new URL(url);
-    return `${u.protocol}//${u.host}${u.pathname}${u.search ? "?…" : ""}`;
+    const hasMore = (u.pathname && u.pathname !== "/") || u.search;
+    return `${u.protocol}//${u.host}${hasMore ? "/…" : ""}`;
   } catch {
     return "<remote browser>";
   }
@@ -169,7 +212,11 @@ export async function resolveWsEndpoint(
   }
   const ws = new URL(info.webSocketDebuggerUrl);
   ws.protocol = base.protocol === "https:" ? "wss:" : "ws:";
-  ws.host = base.host;
+  // hostname + port separately: assigning `host` without a port keeps the old port.
+  ws.hostname = base.hostname;
+  ws.port = base.port;
+  // A token given on the endpoint (?token=…) is needed on the socket too.
+  if (!ws.search && base.search) ws.search = base.search;
   return ws.href;
 }
 
@@ -188,7 +235,6 @@ async function defaultFetchJson(url: string): Promise<unknown> {
 export interface CdpLoginOptions {
   /** ws(s):// or http(s):// CDP endpoint. */
   cdpUrl: string;
-  existingCookieJar?: object | null;
   salesnav?: boolean;
   /** Only used to warn that it is not applied to the remote browser. */
   proxy?: ProxyConfig;
@@ -198,6 +244,8 @@ export interface CdpLoginOptions {
   timeoutMs?: number;
   pollMs?: number;
   salesnavTimeoutMs?: number;
+  callTimeoutMs?: number;
+  recheckOwnTabMs?: number;
 }
 
 interface CdpCookie {
@@ -228,15 +276,19 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 export async function runCdpLogin(options: CdpLoginOptions): Promise<AuthResult> {
   const where = redactEndpoint(options.cdpUrl);
-  const timeoutMs =
-    options.timeoutMs ?? Number.parseInt(process.env.LOGIN_TIMEOUT_MS ?? "300000", 10);
+  const envTimeout = Number.parseInt(process.env.LOGIN_TIMEOUT_MS ?? "", 10);
+  const timeoutMs = options.timeoutMs ?? (envTimeout > 0 ? envTimeout : 300_000);
+  const recheckOwnTabMs = options.recheckOwnTabMs ?? RECHECK_OWN_TAB_MS;
   const pollMs = options.pollMs ?? 1000;
 
   output.info(`Attaching to remote browser at ${where}...`);
   let cdp: CdpSession;
   try {
     const wsUrl = await resolveWsEndpoint(options.cdpUrl, options.fetchJson);
-    cdp = new CdpSession(await (options.connect ?? connectPlatformWebSocket)(wsUrl));
+    cdp = new CdpSession(
+      await (options.connect ?? connectPlatformWebSocket)(wsUrl),
+      options.callTimeoutMs
+    );
   } catch (err) {
     return failure(`Could not attach to the remote browser at ${where}: ${(err as Error).message}`);
   }
@@ -251,14 +303,6 @@ export async function runCdpLogin(options: CdpLoginOptions): Promise<AuthResult>
 
   let targetId: string | null = null;
   try {
-    // Offer the existing session first — LinkedIn may skip the login form.
-    const known = existingCookies(options.existingCookieJar);
-    if (known.length > 0) {
-      await cdp.send("Storage.setCookies", { cookies: known }).catch((err: Error) => {
-        output.debug(`Could not inject existing cookies: ${err.message}`);
-      });
-    }
-
     const created = await cdp.send("Target.createTarget", { url: LOGIN_URL });
     targetId = created.targetId as string;
     const attached = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
@@ -269,17 +313,29 @@ export async function runCdpLogin(options: CdpLoginOptions): Promise<AuthResult>
         `Waiting up to ${Math.max(1, Math.round(timeoutMs / 60000))} minute(s)...`
     );
 
-    // Logged in = a session cookie exists AND some tab has landed on a
-    // logged-in LinkedIn page. Any tab counts: the user may log in wherever
-    // the provider's UI put them.
+    // Logged in = session cookies exist AND the tab WE opened is on a
+    // logged-in LinkedIn page. Our tab started on /login, which LinkedIn only
+    // leaves for a live session — so cookies that merely exist (a stale
+    // session) or some other LinkedIn tab that happens to be open prove
+    // nothing. If the user logs in in a different tab, we re-open /login in
+    // ours: a real session redirects it, a stale one does not.
     const deadline = Date.now() + timeoutMs;
     let cookies: CdpCookie[] = [];
     let loggedIn = false;
+    let lastRecheck = 0;
     while (Date.now() < deadline) {
       cookies = await getLinkedInCookies(cdp);
-      if (hasSession(cookies) && (await anyTabMatches(cdp, LOGGED_IN_URL))) {
-        loggedIn = true;
-        break;
+      if (hasSession(cookies)) {
+        const tabs = await tabUrls(cdp);
+        if (tabs.some((t) => t.targetId === targetId && LOGGED_IN_URL.test(t.url))) {
+          loggedIn = true;
+          break;
+        }
+        const elsewhere = tabs.some((t) => t.targetId !== targetId && LOGGED_IN_URL.test(t.url));
+        if (elsewhere && Date.now() - lastRecheck >= recheckOwnTabMs) {
+          lastRecheck = Date.now();
+          await cdp.send("Page.navigate", { url: LOGIN_URL }, sessionId);
+        }
       }
       await sleep(pollMs);
     }
@@ -289,7 +345,7 @@ export async function runCdpLogin(options: CdpLoginOptions): Promise<AuthResult>
     output.success("Login detected — extracting session...");
 
     if (options.salesnav !== false) {
-      cookies = await warmSalesNavSeat(cdp, sessionId, targetId, {
+      cookies = await warmSalesNavSeat(cdp, sessionId, targetId, cookies, {
         timeoutMs: options.salesnavTimeoutMs ?? 30_000,
         pollMs,
       });
@@ -323,7 +379,7 @@ export async function runCdpLogin(options: CdpLoginOptions): Promise<AuthResult>
 async function getLinkedInCookies(cdp: CdpSession): Promise<CdpCookie[]> {
   const result = await cdp.send("Storage.getCookies");
   const all = (result.cookies as CdpCookie[] | undefined) ?? [];
-  return all.filter((c) => c.domain?.includes("linkedin.com"));
+  return all.filter((c) => isLinkedInDomain(c.domain));
 }
 
 function hasSession(cookies: CdpCookie[]): boolean {
@@ -338,10 +394,6 @@ async function tabUrls(cdp: CdpSession): Promise<Array<{ targetId: string; url: 
   return infos.filter((t) => t.type === "page");
 }
 
-async function anyTabMatches(cdp: CdpSession, pattern: RegExp): Promise<boolean> {
-  return (await tabUrls(cdp)).some((t) => pattern.test(t.url));
-}
-
 /**
  * Visit Sales Navigator in our tab so its SPA sets the seat cookie (`li_a`).
  * Best-effort and optional, exactly like the local flow: accounts without a
@@ -351,10 +403,12 @@ async function warmSalesNavSeat(
   cdp: CdpSession,
   sessionId: string,
   targetId: string,
+  fallback: CdpCookie[],
   timing: { timeoutMs: number; pollMs: number }
 ): Promise<CdpCookie[]> {
   output.info("Checking for a Sales Navigator seat (optional)...");
-  let cookies = await getLinkedInCookies(cdp);
+  // The session was already captured; nothing in here may fail the login.
+  let cookies = fallback;
   try {
     await cdp.send("Page.navigate", { url: SALESNAV_URL }, sessionId);
     const deadline = Date.now() + timing.timeoutMs;
@@ -375,32 +429,4 @@ async function warmSalesNavSeat(
     output.debug(`Sales Navigator warm-up skipped: ${(err as Error).message}`);
   }
   return cookies;
-}
-
-/** Stored (tough-cookie) jar → CDP `Storage.setCookies` params. */
-function existingCookies(jar: object | null | undefined): Array<Record<string, unknown>> {
-  const stored = (jar as { cookies?: Array<Record<string, unknown>> } | null)?.cookies;
-  if (!Array.isArray(stored)) return [];
-  const now = Date.now();
-  const sameSiteMap: Record<string, string> = { strict: "Strict", lax: "Lax", none: "None" };
-  return stored.flatMap((c) => {
-    const domain = (c.domain as string | undefined) ?? "";
-    if (!domain.includes("linkedin.com") || typeof c.key !== "string") return [];
-    const expiresMs =
-      c.expires && c.expires !== "Infinity" ? new Date(c.expires as string).getTime() : null;
-    if (expiresMs !== null && expiresMs <= now) return [];
-    const sameSite = sameSiteMap[String(c.sameSite ?? "").toLowerCase()];
-    return [
-      {
-        name: c.key,
-        value: (c.value as string | undefined) ?? "",
-        domain: domain.startsWith(".") ? domain : `.${domain}`,
-        path: (c.path as string | undefined) ?? "/",
-        secure: c.secure === true,
-        httpOnly: c.httpOnly === true,
-        ...(expiresMs !== null ? { expires: Math.floor(expiresMs / 1000) } : {}),
-        ...(sameSite ? { sameSite } : {}),
-      },
-    ];
-  });
 }
