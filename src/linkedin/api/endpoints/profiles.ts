@@ -66,7 +66,8 @@ export async function getProfileDataBySlug(
   client: LinkedInApiClient,
   slug: string
 ): Promise<BasicProfileData | null> {
-  const variables = `(memberIdentity:${slug})`;
+  // Encoded: a slug may be non-ASCII (`josé-garcia`). A no-op for ASCII slugs.
+  const variables = `(memberIdentity:${encodeURIComponent(slug)})`;
 
   try {
     const response = await client.request<ProfileQueryResponse>({

@@ -2,7 +2,14 @@ import { mkdir, mkdtemp, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ensureAlias, ensureDir, forceAlias, resolveAlias } from "../../src/store/alias.js";
+import {
+  ensureAlias,
+  ensureDir,
+  forceAlias,
+  isSafeAliasName,
+  removeAlias,
+  resolveAlias,
+} from "../../src/store/alias.js";
 
 describe("alias utilities", () => {
   let dir: string;
@@ -95,6 +102,33 @@ describe("alias utilities", () => {
       await mkdir(join(dir, "some-dir"), { recursive: true });
       const result = await resolveAlias(dir, "some-dir");
       expect(result).toBeNull();
+    });
+  });
+
+  describe("unsafe alias names", () => {
+    const UNSAFE = ["", ".", "..", "../x", "a/b", "a\\b", "a\u0000b"];
+
+    it("isSafeAliasName accepts ids, slugs and conversation ids only", () => {
+      for (const ok of ["sarah-chen", "josé-garcia", "ACoAAA_x-1", "2-YWJj==", "x.json"]) {
+        expect(isSafeAliasName(ok), ok).toBe(true);
+      }
+      for (const bad of UNSAFE) expect(isSafeAliasName(bad), JSON.stringify(bad)).toBe(false);
+    });
+
+    it("refuses to create one and never resolves one", async () => {
+      await mkdir(join(dir, "inner"));
+      for (const bad of UNSAFE) {
+        await expect(forceAlias(join(dir, "inner"), bad, "t")).rejects.toThrow(/Unsafe alias/);
+        await expect(ensureAlias(join(dir, "inner"), bad, "t")).rejects.toThrow(/Unsafe alias/);
+        expect(await resolveAlias(join(dir, "inner"), bad)).toBeNull();
+      }
+      await expect(readlink(join(dir, "x"))).rejects.toThrow(); // "../x" was not created
+    });
+
+    it("removeAlias ignores one", async () => {
+      await ensureAlias(dir, "keep", "t");
+      await removeAlias(join(dir, "inner"), "../keep", "t");
+      expect(await readlink(join(dir, "keep"))).toBe("t");
     });
   });
 });
