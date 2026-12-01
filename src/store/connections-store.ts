@@ -20,7 +20,8 @@ import { appendFile, mkdir, readdir, readFile, writeFile } from "node:fs/promise
 import { join } from "node:path";
 import type { ProfileRaw as ProfileRawPayload } from "../linkedin/api/endpoints/profile-detail.js";
 import type { SalesnavPosition, SalesnavSpotlight } from "../linkedin/api/endpoints/salesnav.js";
-import { forceAlias } from "./alias.js";
+import { normalizeSlug } from "../utils/slug.js";
+import { forceAlias, isSafeAliasName } from "./alias.js";
 import type { StoreGit } from "./git.js";
 
 /** A single role in a connection's work history. */
@@ -310,13 +311,18 @@ export type WithdrawFailureReason =
   | "not_pending"
   /** LinkedIn answered but did not confirm the withdraw. */
   | "rejected"
+  /** LinkedIn's sent list could not be read reliably (shape change, interstitial, too long). */
+  | "list_unreadable"
+  /** The local daily withdraw cap was reached. */
+  | "quota_exceeded"
   /** HTTP / auth / proxy / network failure. */
   | "request_failed";
 
 /**
  * One `allman withdraw` attempt — a line of `invitations/withdrawals.jsonl`.
- * Every attempt is logged, failed ones included, so there is a record of what
- * was tried even when no invitation record exists for the person.
+ * Logged for every real (non-dry-run) run that got as far as a session: the
+ * withdraws that worked and every one that failed, so there is a record of
+ * what was tried even when no invitation record exists for the person.
  */
 export interface WithdrawAttempt {
   at: string;
@@ -474,7 +480,7 @@ export class ConnectionsStore {
     merged.firstSeenAt = prev?.firstSeenAt ?? nowIso;
     merged.lastSeenAt = nowIso;
     await writeFile(path, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
-    if (c.publicIdentifier) await forceAlias(dir, c.publicIdentifier, file);
+    await aliasSlug(dir, c.publicIdentifier, file);
   }
 
   /**
@@ -512,6 +518,7 @@ export class ConnectionsStore {
    * "not known locally", not "definitely not connected".
    */
   async hasConnection(idOrSlug: string): Promise<boolean> {
+    if (!isSafeAliasName(idOrSlug)) return false;
     for (const name of [`${idOrSlug}.json`, idOrSlug]) {
       // Slug symlinks are stored without the .json suffix; both resolve to the
       // same record, so read whichever exists.
@@ -551,16 +558,20 @@ export class ConnectionsStore {
 
   /** Read a previously recorded invitation by invitee id (null if none). */
   async readInvitation(inviteeId: string): Promise<StoredInvitation | null> {
-    return readJson<StoredInvitation>(join(this.accountDir, "invitations", `${inviteeId}.json`));
+    if (!isSafeAliasName(inviteeId)) return null;
+    const rec = await readJson<StoredInvitation>(
+      join(this.accountDir, "invitations", `${inviteeId}.json`)
+    );
+    // The file name is the key: a record that says otherwise is not this one.
+    return isInvitation(rec) && rec.inviteeId === inviteeId ? rec : null;
   }
 
-  /** Read an invitation by invitee id OR public slug (the `{slug}` symlink). */
-  async findInvitation(idOrSlug: string): Promise<StoredInvitation | null> {
-    if (!idOrSlug || idOrSlug.includes("/") || idOrSlug.startsWith(".")) return null;
-    return (
-      (await this.readInvitation(idOrSlug)) ??
-      (await readJson<StoredInvitation>(join(this.accountDir, "invitations", idOrSlug)))
-    );
+  /** Read a recorded invitation through its `{slug}` symlink (null if none). */
+  async readInvitationBySlug(slug: string): Promise<StoredInvitation | null> {
+    const alias = normalizeSlug(slug);
+    if (!alias) return null;
+    const rec = await readJson<StoredInvitation>(join(this.accountDir, "invitations", alias));
+    return isInvitation(rec) ? rec : null;
   }
 
   /** Append one `allman withdraw` attempt (success or failure) to the log. */
@@ -603,7 +614,7 @@ export class ConnectionsStore {
     await mkdir(dir, { recursive: true });
     const file = `${inv.inviteeId}.json`;
     await writeFile(join(dir, file), `${JSON.stringify(inv, null, 2)}\n`, "utf8");
-    if (inv.publicIdentifier) await forceAlias(dir, inv.publicIdentifier, file);
+    await aliasSlug(dir, inv.publicIdentifier, file);
   }
 
   /** Write the connections-of search metadata + the by-target-slug symlink. */
@@ -638,7 +649,7 @@ export class ConnectionsStore {
     merged.firstSeenAt = prev?.firstSeenAt ?? nowIso;
     merged.lastSeenAt = nowIso;
     await writeFile(path, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
-    if (r.publicIdentifier) await forceAlias(dir, r.publicIdentifier, file);
+    await aliasSlug(dir, r.publicIdentifier, file);
   }
 
   /** The directory key for a connections-of search (the target's flagship id). */
@@ -649,6 +660,25 @@ export class ConnectionsStore {
 
 async function readFirstSeen(path: string): Promise<string | null> {
   return (await readJson<{ firstSeenAt?: string }>(path))?.firstSeenAt ?? null;
+}
+
+/**
+ * Point `{slug}` at a record file. The alias name is always the normalized
+ * slug (what lookups use); a public identifier that is not a well-formed slug
+ * gets no alias rather than a guessed or unsafe one.
+ */
+async function aliasSlug(dir: string, publicIdentifier: unknown, file: string): Promise<void> {
+  const alias = normalizeSlug(typeof publicIdentifier === "string" ? publicIdentifier : null);
+  if (alias) await forceAlias(dir, alias, file);
+}
+
+function isInvitation(rec: StoredInvitation | null): rec is StoredInvitation {
+  return (
+    !!rec &&
+    typeof rec.inviteeId === "string" &&
+    typeof rec.invitationUrn === "string" &&
+    rec.invitationUrn.startsWith("urn:li:fsd_invitation:")
+  );
 }
 
 async function readJson<T>(path: string): Promise<T | null> {

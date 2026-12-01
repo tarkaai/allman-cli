@@ -53,6 +53,14 @@ export function defaultInviteQuota(hasSalesNavSeat: boolean): QuotaWindow {
   return hasSalesNavSeat ? { max: 40, windowMs: DAY_MS } : { max: 10, windowMs: DAY_MS };
 }
 
+/**
+ * Withdrawing is not outreach, so the cap is the same with or without a seat:
+ * it exists to stop a runaway loop, not to ration a scarce allowance.
+ */
+export function defaultWithdrawQuota(): QuotaWindow {
+  return { max: 50, windowMs: DAY_MS };
+}
+
 export interface QuotaState {
   /** Unix-ms timestamps of events, oldest first. Pruned to the window. */
   timestamps: number[];

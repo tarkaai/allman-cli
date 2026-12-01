@@ -50,6 +50,7 @@ export interface AccountRateState {
   enrichmentTimestamps?: number[];
   companyTimestamps?: number[];
   inviteTimestamps?: number[];
+  withdrawTimestamps?: number[];
 }
 
 /** inbox-state.json — tracks what messages have been shown in `inbox`. Not git-committed. */
@@ -96,6 +97,8 @@ export interface AccountConfig {
     /** Window for `maxCompanyLookups`, in ms (default: 1h with a seat, 24h without). */
     companyWindowMs?: number;
     maxInvitesPerDay?: number;
+    /** Max invitation withdraws per rolling day. Default: 50. */
+    maxWithdrawsPerDay?: number;
   };
   /** Optional git remote for message history backup */
   git?: {

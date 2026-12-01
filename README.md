@@ -723,11 +723,15 @@ allman withdraw sarah-chen --json                       # machine-readable resul
 - The recipient is **not notified**, and withdrawing stops LinkedIn's reminder emails to them.
 - You **can't send a new invitation to the same member for up to three weeks**. `allman connect` knows this: it refuses to re-invite someone inside that window and tells you the date it reopens.
 - A withdrawn invitation **can't be restored**.
-- There is **no bulk withdraw**. This command withdraws one invitation per run, spaced at least 5s apart (`rateLimit.minWithdrawIntervalMs`).
+- There is **no bulk withdraw**. This command withdraws one invitation per run, spaced at least 5s apart (`rateLimit.minWithdrawIntervalMs`) and capped at **50 per rolling day** (`rateLimit.maxWithdrawsPerDay`), both persisted across runs.
 
-**How it finds the invitation.** An invitation sent with `allman connect` is already in `invitations/`, so the withdraw is one request. Otherwise allman pages through your *Sent invitations* list (the one at `linkedin.com/mynetwork/invitation-manager/sent/`, 10 per page, newest first, 1–3s between pages) until it finds the person, so an old invitation in a long list takes a little while. `--dry-run` does the lookup and stops.
+**How it finds the invitation.** An invitation sent with `allman connect` is already in `invitations/`, so the withdraw is one request. Otherwise allman pages through your *Sent invitations* list (the one at `linkedin.com/mynetwork/invitation-manager/sent/`, 10 per page, newest first, 1–3s between pages) until it finds the person, so an old invitation in a long list takes a little while. `--dry-run` does the lookup and stops — it never writes to the store or commits, whether the lookup succeeds or fails.
 
-**What gets stored.** On success the invitation record (`{myProfileId}/invitations/{inviteeId}.json`, created if allman didn't send the invitation) gets a `withdrawnAt` timestamp. **Every attempt, failed ones included**, is appended to `{myProfileId}/invitations/withdrawals.jsonl` and committed:
+**If allman already withdrew it.** A record marked `withdrawnAt` is believed for **20 days** — one day less than LinkedIn's three-week re-invite block, during which nothing new can be pending — and the command says "already withdrawn" without a request. After that the person may have been invited again from the web or the app, so allman reads the sent list: a pending invitation is withdrawn, and if there is none it reports the earlier withdraw as confirmed.
+
+**The target must be an exact slug.** A URL is accepted only if its whole `/in/<slug>` segment is a well-formed slug (percent-escapes are decoded, so `…/in/jos%C3%A9-garcia` and `…/in/josé-garcia` are the same person). Anything else is refused rather than shortened to a slug that could be somebody else.
+
+**What gets stored.** On success the invitation record (`{myProfileId}/invitations/{inviteeId}.json`, created if allman didn't send the invitation) gets a `withdrawnAt` timestamp. Every real run that gets as far as a LinkedIn session — **the withdraws that worked and every one that failed** — is appended to `{myProfileId}/invitations/withdrawals.jsonl` and committed. Not logged: a target that can't be parsed, a missing login, the "already withdrawn" no-op, and anything under `--dry-run`.
 
 ```json
 {"at":"2026-12-01T05:22:02.280Z","target":"sarah-chen","ok":false,"inviteeId":null,"publicIdentifier":"sarah-chen","invitationUrn":null,"source":null,"reason":"not_pending","message":"No pending invitation to sarah-chen among your 89 sent invitation(s) — …","statusCode":null}
@@ -740,6 +744,8 @@ A failed withdraw exits non-zero. `reason` is one of:
 | `not_pending` | No pending invitation to this person in your sent list — it was accepted, already withdrawn, or never sent |
 | `already_connected` | The person is in your local `connections/` store, so the invitation was accepted |
 | `rejected` | LinkedIn answered but did not confirm the withdraw (its message is in `message`) |
+| `list_unreadable` | The sent list could not be read to its end (LinkedIn changed its shape, served an interstitial, or it is over 1,000 long) — **not** the same as "nothing pending" |
+| `quota_exceeded` | The local daily withdraw cap was reached |
 | `request_failed` | HTTP, session, proxy, or network failure (`statusCode` when there is one) |
 
 **Options:**

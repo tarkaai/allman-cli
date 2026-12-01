@@ -76,6 +76,16 @@ describe("resolveQuotaWindow", () => {
   it("uses seat-aware defaults when config is empty", () => {
     expect(resolveQuotaWindow("enrichment", {}, true)).toEqual({ max: 100, windowMs: HOUR_MS });
     expect(resolveQuotaWindow("invite", {}, false)).toEqual({ max: 10, windowMs: DAY_MS });
+    // Withdraws are capped the same with or without a seat.
+    expect(resolveQuotaWindow("withdraw", {}, false)).toEqual({ max: 50, windowMs: DAY_MS });
+    expect(resolveQuotaWindow("withdraw", {}, true)).toEqual({ max: 50, windowMs: DAY_MS });
+    expect(
+      resolveQuotaWindow(
+        "withdraw",
+        { rateLimit: { minMessageIntervalMs: 0, maxWithdrawsPerDay: 3 } },
+        true
+      )
+    ).toEqual({ max: 3, windowMs: DAY_MS });
   });
 
   it("honors per-account overrides", () => {
