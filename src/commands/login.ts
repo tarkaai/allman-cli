@@ -1,16 +1,24 @@
 import { buildApiClient } from "../linkedin/api/client.js";
 import { loadCookieJar } from "../linkedin/api/cookies.js";
 import { getMyProfile, getProfileUrnBySlug } from "../linkedin/api/endpoints/profiles.js";
+import { describeProxy, parseProxySpec } from "../linkedin/api/proxy.js";
 import { loadSession } from "../linkedin/api/session.js";
-import { runLogin } from "../linkedin/auth/playwright-auth.js";
+import { type LoginFlow, selectLoginFlow } from "../linkedin/auth/login-flow.js";
+import type { AuthResult } from "../linkedin/auth/playwright-auth.js";
 import { resolveStorePath, Store } from "../store/index.js";
+import type { ProxyConfig } from "../store/types.js";
 import * as output from "../utils/output.js";
 import { fetchOwnProfile } from "./whoami.js";
 
 export interface LoginOptions {
   account?: string;
   store?: string;
-  proxy?: string;
+  /** `--proxy <spec>` sets the account proxy; `--no-proxy` (false) removes it. */
+  proxy?: string | false;
+  /** Attach to a remote browser over CDP instead of launching one locally. */
+  cdpUrl?: string;
+  /** Import cookies from a file (`-` = stdin) instead of using a browser. */
+  cookies?: string;
   json?: boolean;
   /** Warm + capture the Sales Navigator seat cookie during login. Default true;
    *  set false (via --no-salesnav) to skip the optional SalesNav visit. */
@@ -23,19 +31,15 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   await store.init();
 
   // Parse proxy config if provided
-  let proxyConfig: { host: string; port: number; username?: string; password?: string } | undefined;
-  if (options.proxy) {
-    const [host, port, username, password] = options.proxy.split(":");
-    if (!host || !port) {
-      output.error(`Invalid proxy format. Expected host:port[:username:password]`, 1);
+  let proxyConfig: ProxyConfig | undefined;
+  const removeProxy = options.proxy === false;
+  if (typeof options.proxy === "string") {
+    try {
+      proxyConfig = parseProxySpec(options.proxy);
+    } catch (err) {
+      output.error((err as Error).message, 1);
       return;
     }
-    proxyConfig = {
-      host,
-      port: parseInt(port, 10),
-      ...(username ? { username } : {}),
-      ...(password ? { password } : {}),
-    };
   }
 
   // Check for existing account to inject cookies (re-auth flow)
@@ -57,12 +61,40 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
     }
   }
 
+  // The proxy this login runs under: a new --proxy, else the one already saved
+  // for the account being re-authenticated (unless --no-proxy clears it). The
+  // browser, the identity lookups below, and every later API call share it.
+  let effectiveProxy = proxyConfig;
+  if (!effectiveProxy && !removeProxy && existingProfileId) {
+    effectiveProxy = (await store.accounts.readConfig(existingProfileId)).proxy;
+  }
+
+  let flow: LoginFlow;
+  try {
+    flow = selectLoginFlow({
+      cookies: options.cookies,
+      cdpUrl: options.cdpUrl,
+      proxy: effectiveProxy,
+      existingCookieJar,
+      salesnav: options.salesnav !== false,
+    });
+  } catch (err) {
+    output.error((err as Error).message, 1);
+    return;
+  }
+
   output.info("This tool accesses your LinkedIn account on your behalf using your own");
   output.info("credentials. You are responsible for compliance with LinkedIn's Terms of Service.");
   output.info("All data stays on your machine — nothing is sent to Tarka or any third party.");
   output.info("");
 
-  const result = await runLogin({ existingCookieJar, salesnav: options.salesnav !== false });
+  let result: AuthResult;
+  try {
+    result = await flow.run();
+  } catch (err) {
+    output.error(`Login failed: ${(err as Error).message}`, 1);
+    return;
+  }
 
   if (!result.success) {
     output.error(`Login failed: ${result.error ?? "unknown error"}`, 1);
@@ -79,7 +111,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   // response to sniff, no /in/ redirect). The session is still good, so identify
   // it via the API before giving up — throwing away a captured session (and its
   // Sales Navigator seat) just to retry the browser dance is the worse outcome.
-  const tempClient = () => buildTempClient(result);
+  const tempClient = () => buildTempClient(result, effectiveProxy);
 
   // 1. Slug known → look the URN up by slug.
   if (!profileId && profileSlug) {
@@ -96,7 +128,11 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 
   // 2. Ask LinkedIn who the session belongs to (voyager/api/me).
   if (!profileId) {
-    output.info("Browser didn't expose the profile ID — identifying the session via the API...");
+    output.info(
+      flow.name === "cookies"
+        ? "Identifying the imported session via the API..."
+        : "Browser didn't expose the profile ID — identifying the session via the API..."
+    );
     const me = await getMyProfile(tempClient());
     if (me) {
       profileId = me.urn.replace("urn:li:fsd_profile:", "");
@@ -132,7 +168,13 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   }
 
   if (!profileId) {
-    output.error("Could not determine LinkedIn profile ID. Try logging in again.", 1);
+    output.error(
+      "Could not determine LinkedIn profile ID. Try logging in again." +
+        (effectiveProxy
+          ? ` (Identity lookups go through the account proxy ${describeProxy(effectiveProxy)} — check it is reachable; run with --debug for details.)`
+          : ""),
+      1
+    );
     return;
   }
 
@@ -158,10 +200,24 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
     `login: ${profileId.slice(0, 12)}`
   );
 
-  // Save proxy config if provided
+  // Save / remove the proxy. Merge into the existing config — rate limits and
+  // the git remote live in the same file and must survive a re-login.
+  const savedConfig = await store.accounts.readConfig(profileId);
   if (proxyConfig) {
-    await store.accounts.writeConfig(profileId, { proxy: proxyConfig });
-    output.info(`Proxy configured: ${proxyConfig.host}:${proxyConfig.port}`);
+    await store.accounts.writeConfig(profileId, { ...savedConfig, proxy: proxyConfig });
+    output.info(`Proxy configured: ${describeProxy(proxyConfig)}`);
+  } else if (removeProxy && savedConfig.proxy) {
+    const { proxy: _removed, ...rest } = savedConfig;
+    await store.accounts.writeConfig(profileId, rest);
+    output.info("Proxy removed — this account now connects directly.");
+  } else if (savedConfig.proxy && !effectiveProxy && flow.usesAccountProxy) {
+    // Logged in without naming the account, so its saved proxy wasn't known
+    // until now: the browser session came from this machine's own IP.
+    output.warn(
+      `This account has a saved proxy (${describeProxy(savedConfig.proxy)}) but the login browser ` +
+        "did not use it. Pass --account <slug> when re-authenticating so the browser goes " +
+        "through the proxy too."
+    );
   }
 
   // Create symlinks
@@ -215,7 +271,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
  * An API client wired to the cookies the browser just captured, for the
  * identity lookups that run before the account record exists.
  */
-function buildTempClient(result: Awaited<ReturnType<typeof runLogin>>) {
+function buildTempClient(result: AuthResult, proxy: ProxyConfig | undefined) {
   const tempRecord = {
     urn: null,
     profileSlug: null,
@@ -230,7 +286,7 @@ function buildTempClient(result: Awaited<ReturnType<typeof runLogin>>) {
     cookiesUpdatedAt: new Date().toISOString(),
     lastSyncAt: null,
   };
-  const apiClient = buildApiClient(tempRecord, async () => {}, undefined);
+  const apiClient = buildApiClient(tempRecord, async () => {}, proxy);
   apiClient.updateJar(loadCookieJar(tempRecord));
   return apiClient;
 }

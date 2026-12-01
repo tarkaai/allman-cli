@@ -25,10 +25,11 @@ import axios from "axios";
 import * as output from "../../utils/output.js";
 import type { LinkedInApiClient } from "../api/client.js";
 import { buildCookieHeader, getCsrfToken } from "../api/cookies.js";
+import { ProxyError } from "../api/proxy.js";
 
-const SSE_URL = "https://www.linkedin.com/realtime/connect";
-const HEARTBEAT_URL =
-  "https://www.linkedin.com/realtime/realtimeFrontendClientConnectivityTracking";
+const DEFAULT_ORIGIN = "https://www.linkedin.com";
+const SSE_PATH = "/realtime/connect";
+const HEARTBEAT_PATH = "/realtime/realtimeFrontendClientConnectivityTracking";
 const HEARTBEAT_INTERVAL_MS = 60_000;
 
 // Regex to extract event topic name from the topic string
@@ -75,6 +76,8 @@ export interface SseClientOptions {
   maxReconnectAttempts?: number;
   /** Initial backoff in ms. Default: 1000. */
   initialBackoffMs?: number;
+  /** Realtime origin. Default: https://www.linkedin.com (overridden in tests). */
+  origin?: string;
 }
 
 export class SseClient {
@@ -122,7 +125,10 @@ export class SseClient {
         }
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
-        output.debug(`SSE stream error: ${msg}`);
+        // A proxy failure is a configuration problem the user has to see, not
+        // reconnect noise — it goes to stderr at warn level on every attempt.
+        if (err instanceof ProxyError) output.warn(msg);
+        else output.debug(`SSE stream error: ${msg}`);
         yield {
           type: "raw",
           raw: { error: msg },
@@ -150,7 +156,7 @@ export class SseClient {
 
     const response = await axios({
       method: "GET",
-      url: SSE_URL,
+      url: `${this.options.origin ?? DEFAULT_ORIGIN}${SSE_PATH}`,
       params: { rc: "1" },
       headers: {
         accept: "text/event-stream",
@@ -179,7 +185,14 @@ export class SseClient {
       timeout: 0, // no timeout for SSE
       maxRedirects: 0,
       validateStatus: () => true,
+      ...this.apiClient.transportConfig(),
+    }).catch((err: unknown) => {
+      // Never fall back to a direct connection: surface the proxy by name.
+      throw this.apiClient.transportError(err);
     });
+
+    const proxyErr = this.apiClient.transportStatusError(response.status);
+    if (proxyErr) throw proxyErr;
 
     if (response.status === 401 || response.status === 302) {
       throw new Error("LinkedIn session expired. Run `allman login` to re-authenticate.");
@@ -385,37 +398,47 @@ export class SseClient {
 
     this.heartbeatTimer = setInterval(async () => {
       try {
-        const jar = this.apiClient.getJar();
-        const csrfToken = (await getCsrfToken(jar)) ?? "";
-        const cookieHeader = await buildCookieHeader(jar);
-
-        await axios.post(
-          HEARTBEAT_URL,
-          {
-            action: "sendHeartbeat",
-            isFirstHeartbeat: isFirst,
-            isLastHeartbeat: false,
-            realtimeSessionId: connectionId,
-            mpName: "voyager-web",
-            mpVersion: this.mpVersion,
-            clientId: "voyager-web",
-            actorUrn: this.senderProfileUrn,
-            contextUrns: [this.senderProfileUrn],
-          },
-          {
-            headers: {
-              "csrf-token": csrfToken,
-              cookie: cookieHeader,
-              "content-type": "application/json",
-            },
-          }
-        );
+        await this.sendHeartbeat(connectionId, isFirst);
         output.debug("SSE: heartbeat sent");
         isFirst = false;
       } catch (err: unknown) {
         output.debug(`SSE: heartbeat failed: ${String(err)}`);
       }
     }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  /** One keep-alive POST. Uses the account's network path like the stream. */
+  private async sendHeartbeat(connectionId: string, isFirst: boolean): Promise<void> {
+    const jar = this.apiClient.getJar();
+    const csrfToken = (await getCsrfToken(jar)) ?? "";
+    const cookieHeader = await buildCookieHeader(jar);
+
+    await axios
+      .post(
+        `${this.options.origin ?? DEFAULT_ORIGIN}${HEARTBEAT_PATH}`,
+        {
+          action: "sendHeartbeat",
+          isFirstHeartbeat: isFirst,
+          isLastHeartbeat: false,
+          realtimeSessionId: connectionId,
+          mpName: "voyager-web",
+          mpVersion: this.mpVersion,
+          clientId: "voyager-web",
+          actorUrn: this.senderProfileUrn,
+          contextUrns: [this.senderProfileUrn],
+        },
+        {
+          headers: {
+            "csrf-token": csrfToken,
+            cookie: cookieHeader,
+            "content-type": "application/json",
+          },
+          ...this.apiClient.transportConfig(),
+        }
+      )
+      .catch((err: unknown) => {
+        throw this.apiClient.transportError(err);
+      });
   }
 
   private stopHeartbeat(): void {

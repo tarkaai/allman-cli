@@ -22,7 +22,6 @@
     "@biomejs/biome": "^2.4.10",
     "@types/node": "^25.5.0",
     "@types/tough-cookie": "^4.0.5",
-    "@types/tunnel": "^0.0.7",
     "@vitest/coverage-v8": "^4.1.2",
     "typescript": "^5.9.3",
     "vitest": "^4.1.2"
@@ -31,9 +30,9 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "axios": "^1.14.0",
     "commander": "^14.0.3",
+    "https-proxy-agent": "^9.1.0",
     "playwright": "^1.58.2",
     "simple-git": "^3.33.0",
-    "tough-cookie": "^6.0.1",
-    "tunnel": "^0.0.6"
+    "tough-cookie": "^6.0.1"
   }
 }

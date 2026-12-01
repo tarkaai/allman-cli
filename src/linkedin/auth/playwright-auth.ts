@@ -1,5 +1,11 @@
 /**
- * LinkedIn authentication via headed Playwright browser.
+ * LinkedIn authentication via a headed Playwright browser launched on this
+ * machine — the default login flow. It is one flow among several (see
+ * login-flow.ts): a remote browser over CDP (cdp-login.ts) and cookie import
+ * (cookie-import.ts) produce the same AuthResult without Playwright.
+ *
+ * The account proxy, if any, is applied to the browser, so the login and
+ * every later API call share one IP.
  *
  * Because LinkedIn's login flow is highly interactive (2FA app notifications,
  * TOTP codes, email codes, captcha, device verification), we always use a
@@ -21,9 +27,11 @@
  * Timeout: 5 minutes (configurable via LOGIN_TIMEOUT_MS env var).
  */
 
-import { type BrowserContext, chromium, type Page } from "playwright";
+import type { BrowserContext, Page } from "playwright";
+import type { ProxyConfig } from "../../store/types.js";
 import * as output from "../../utils/output.js";
 import { cookiesFromPlaywright, isAuthenticated, type PlaywrightCookie } from "../api/cookies.js";
+import { describeProxy, toPlaywrightProxy } from "../api/proxy.js";
 
 const LOGIN_URL = "https://www.linkedin.com/login";
 const FEED_URL_PATTERN = /linkedin\.com\/(feed|in\/|messaging)/;
@@ -49,20 +57,31 @@ export interface AuthOptions {
   executablePath?: string;
   /** Visit Sales Navigator to capture the seat cookie (optional; default true). */
   salesnav?: boolean;
+  /** Account proxy — applied to the launched browser. */
+  proxy?: ProxyConfig;
 }
 
-/**
- * Run the interactive login flow.
- * Opens a headed Chromium window and waits for the user to authenticate.
- */
-export async function runLogin(options: AuthOptions = {}): Promise<AuthResult> {
+/** A browser we can log in with, however it was obtained. */
+interface LoginBrowser {
+  context: BrowserContext;
+  close: () => Promise<void>;
+}
+
+/** Launch headed Chromium on this machine, through the account proxy if set. */
+async function launchLocalBrowser(options: AuthOptions): Promise<LoginBrowser> {
+  const { chromium } = await import("playwright");
   const executablePath = options.executablePath ?? process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  const proxy = toPlaywrightProxy(options.proxy);
 
   output.info("Opening LinkedIn in browser — please complete login in the browser window.");
+  if (options.proxy) {
+    output.info(`Browser is using the account proxy ${describeProxy(options.proxy)}.`);
+  }
 
   const browser = await chromium.launch({
     headless: false,
     ...(executablePath ? { executablePath } : {}),
+    ...(proxy ? { proxy } : {}),
     args: ["--no-sandbox", "--disable-blink-features=AutomationControlled", "--disable-infobars"],
   });
 
@@ -71,7 +90,45 @@ export async function runLogin(options: AuthOptions = {}): Promise<AuthResult> {
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     viewport: { width: 1280, height: 800 },
   });
+  return { context, close: () => browser.close().catch(() => {}) };
+}
 
+/**
+ * Run the interactive browser login flow: open a headed Chromium window and
+ * wait for the user to authenticate.
+ */
+export async function runLogin(options: AuthOptions = {}): Promise<AuthResult> {
+  let browser: LoginBrowser;
+  try {
+    browser = await launchLocalBrowser(options);
+  } catch (err) {
+    return failure(String((err as Error).message ?? err));
+  }
+  try {
+    return await captureSession(browser.context, options);
+  } finally {
+    await browser.close();
+  }
+}
+
+function failure(error: string): AuthResult {
+  return {
+    success: false,
+    profileUrn: null,
+    name: null,
+    headline: null,
+    profileUrl: null,
+    imageUrl: null,
+    cookieJar: {},
+    error,
+  };
+}
+
+/**
+ * Everything after "we have a browser": inject known cookies, wait for the
+ * user to finish logging in, then read the session out. Browser-agnostic.
+ */
+async function captureSession(context: BrowserContext, options: AuthOptions): Promise<AuthResult> {
   // Inject existing cookies if provided (may let us skip login entirely)
   if (options.existingCookieJar) {
     try {
@@ -136,17 +193,7 @@ export async function runLogin(options: AuthOptions = {}): Promise<AuthResult> {
   try {
     await page.waitForURL(FEED_URL_PATTERN, { timeout: LOGIN_TIMEOUT_MS });
   } catch {
-    await browser.close();
-    return {
-      success: false,
-      profileUrn: null,
-      name: null,
-      headline: null,
-      profileUrl: null,
-      imageUrl: null,
-      cookieJar: {},
-      error: `Login timed out after ${LOGIN_TIMEOUT_MS / 1000}s. Please try again.`,
-    };
+    return failure(`Login timed out after ${LOGIN_TIMEOUT_MS / 1000}s. Please try again.`);
   }
 
   output.success("Login detected — extracting session...");
@@ -185,17 +232,7 @@ export async function runLogin(options: AuthOptions = {}): Promise<AuthResult> {
 
   const isAuth = await isAuthenticated(jar);
   if (!isAuth) {
-    await browser.close();
-    return {
-      success: false,
-      profileUrn: null,
-      name: null,
-      headline: null,
-      profileUrl: null,
-      imageUrl: null,
-      cookieJar: {},
-      error: "Authentication appeared to succeed but session cookies are missing.",
-    };
+    return failure("Authentication appeared to succeed but session cookies are missing.");
   }
 
   // Extract profile data from page DOM if not captured via interception
@@ -205,8 +242,6 @@ export async function runLogin(options: AuthOptions = {}): Promise<AuthResult> {
     (interceptedProfileData as ProfileApiData | null)?.headline ?? domProfile.headline;
   const profileUrl = domProfile.profileUrl;
   const imageUrl = domProfile.imageUrl;
-
-  await browser.close();
 
   const { serializeCookieJar } = await import("../api/cookies.js");
   const cookieJar = serializeCookieJar(jar);
