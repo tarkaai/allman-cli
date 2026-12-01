@@ -190,10 +190,14 @@ export function noProxyMatch(
       if (isIp) return raw.trim();
       continue;
     }
-    const name = entry
-      .replace(/^\*?\./, "")
-      .replace(/^\[|\]$/g, "")
-      .replace(/\]?:\d+$/, "");
+    let name = entry.replace(/^\*?\./, "");
+    if (name.startsWith("[")) {
+      // [ipv6] or [ipv6]:port
+      name = name.slice(1, name.indexOf("]") > 0 ? name.indexOf("]") : undefined);
+    } else if (name.split(":").length === 2) {
+      // host:port (more than one colon is a bare IPv6 address — leave it)
+      name = name.replace(/:\d+$/, "");
+    }
     if (!name) continue;
     if (target === name || target.endsWith(`.${name}`)) return raw.trim();
   }
@@ -283,7 +287,7 @@ export function probeProxyConnect(
   proxy: ProxyConfig,
   host: string,
   port: number,
-  timeoutMs = 5000
+  timeoutMs = 3000
 ): Promise<number | null> {
   return new Promise((resolve) => {
     let settled = false;
@@ -346,7 +350,7 @@ export async function proxyStatusFailure(
   }
   return new ProxyError(
     `The account proxy ${describeProxy(proxy)} refused to connect to ${host} (HTTP ${proxyStatus}) — ` +
-      "this response came from the proxy, not from LinkedIn, so your LinkedIn session is not the problem. " +
+      "this response most likely came from the proxy, not from LinkedIn, so check the proxy before re-logging in. " +
       "Not retried over a direct connection. Check the proxy's allow-list, quota and status."
   );
 }

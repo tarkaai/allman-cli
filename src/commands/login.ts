@@ -48,15 +48,19 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   let existingProfileId: string | null = null;
   let existingSlug: string | null = null;
 
-  if (options.account) {
-    const resolved = await store.accounts.resolveId(options.account);
+  // Which account the user means: --account, else $ALLMAN_ACCOUNT (the same
+  // default every other command honours). Only --account may create an alias.
+  const namedAccount = options.account ?? (process.env.ALLMAN_ACCOUNT || undefined);
+
+  if (namedAccount) {
+    const resolved = await store.accounts.resolveId(namedAccount);
     if (resolved) {
       existingProfileId = resolved;
       const existing = await store.accounts.read(resolved);
       existingCookieJar = existing?.cookieJar ?? null;
       existingSlug = existing?.profileSlug ?? null;
       if (existingCookieJar) {
-        output.info(`Re-authenticating existing account (${options.account})...`);
+        output.info(`Re-authenticating existing account (${namedAccount})...`);
       }
     }
   }
@@ -64,22 +68,32 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   // The proxy this login runs under: a new --proxy, else the one already saved
   // for the account being re-authenticated (unless --no-proxy clears it). The
   // browser, the identity lookups below, and every later API call share it.
+  //
+  // With no account named and exactly one account in the store, that account
+  // is the default everywhere else in the CLI (`start` relies on it), so its
+  // proxy is the one to use. This borrows only its proxy: its cookies are not
+  // injected and its identity is not assumed.
+  let proxyAccountId = existingProfileId;
+  if (!proxyAccountId && !namedAccount) {
+    const all = await store.accounts.list();
+    if (all.length === 1) proxyAccountId = all[0] ?? null;
+  }
   let effectiveProxy = proxyConfig;
-  if (!effectiveProxy && !removeProxy && existingProfileId) {
-    effectiveProxy = (await store.accounts.readConfig(existingProfileId)).proxy;
+  if (!effectiveProxy && !removeProxy && proxyAccountId) {
+    effectiveProxy = (await store.accounts.readConfig(proxyAccountId)).proxy;
   }
 
   // Without --account or --proxy we cannot know which account is logging in
   // until after its session has been used for an identity lookup — which would
   // go out directly. If this store has proxied accounts, that could be one of
   // them, so ask instead of guessing.
-  if (!effectiveProxy && !removeProxy && !options.account) {
+  if (!effectiveProxy && !removeProxy && !namedAccount) {
     const proxied = await proxiedAccounts(store);
     if (proxied.length > 0) {
       output.error(
         `This store has ${proxied.length === 1 ? "an account" : "accounts"} with a saved proxy ` +
           `(${proxied.join(", ")}). Say which account you are logging in to so its proxy is used ` +
-          "from the first request: `allman login --account <slug>`. For a new account, pass " +
+          "from the first request: `allman login --account <slug>` (or set ALLMAN_ACCOUNT). For a new account, pass " +
           "`--account <new-name>` (add `--proxy <host:port>` to give it a proxy).",
         1
       );
@@ -178,7 +192,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   ) {
     output.error(
       `The browser session belongs to "${profileSlug}", not to the existing account ` +
-        `"${options.account}" (${existingSlug}). Nothing was written — log in again without ` +
+        `"${namedAccount}" (${existingSlug}). Nothing was written — log in again without ` +
         `--account, or with the account that matches.`,
       1
     );
@@ -190,7 +204,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   if (!profileId && existingProfileId && flow.name !== "local") {
     output.error(
       `LinkedIn did not confirm who this session belongs to, so it was not saved to ` +
-        `"${options.account}". The cookies may be expired or belong to another account.` +
+        `"${namedAccount}". The cookies may be expired or belong to another account.` +
         (effectiveProxy
           ? ` (The lookup went through the account proxy ${describeProxy(effectiveProxy)}.)`
           : ""),
@@ -201,7 +215,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   if (!profileId && existingProfileId) {
     output.warn(
       `Could not confirm the profile ID from LinkedIn; assuming it is the existing account ` +
-        `"${options.account}" (${existingProfileId.slice(0, 12)}…). Run \`allman status\` to verify.`
+        `"${namedAccount}" (${existingProfileId.slice(0, 12)}…). Run \`allman status\` to verify.`
     );
     profileId = existingProfileId;
   }

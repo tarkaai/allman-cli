@@ -48,6 +48,30 @@ const FUTURE = Math.floor(Date.now() / 1000) + 86_400;
 const readConfig = async (id = ME_ID) =>
   JSON.parse(await readFile(join(h.storePath, id, "config.json"), "utf8"));
 
+const SECOND_ID = "ACoSYNTH000000000000000000000000SECOND";
+
+/** A second, unproxied account — so the store no longer has a single default. */
+async function seedSecondAccount() {
+  const store = new Store({ path: h.storePath, gitDebounceMs: 0 });
+  await store.init();
+  await store.accounts.write(SECOND_ID, {
+    urn: `urn:li:fsd_profile:${SECOND_ID}`,
+    profileSlug: "second-person",
+    name: "Second Person",
+    headline: null,
+    profileUrl: null,
+    imageUrl: null,
+    userType: null,
+    networkSize: null,
+    status: "authenticated",
+    cookieJar: JAR,
+    cookiesUpdatedAt: "2026-01-01T00:00:00.000Z",
+    lastSyncAt: null,
+  });
+  await store.accounts.createAlias("second-person", SECOND_ID);
+  await store.git.flush();
+}
+
 async function seedAccount(config?: object) {
   const store = new Store({ path: h.storePath, gitDebounceMs: 0 });
   await store.init();
@@ -90,8 +114,10 @@ beforeEach(async () => {
   });
   stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
   delete process.env.ALLMAN_CDP_URL;
+  delete process.env.ALLMAN_ACCOUNT;
 });
 afterEach(async () => {
+  delete process.env.ALLMAN_ACCOUNT;
   vi.clearAllMocks();
   vi.restoreAllMocks();
   delete process.env.ALLMAN_CDP_URL;
@@ -166,8 +192,9 @@ describe("login: account proxy", () => {
     expect(await readConfig()).toEqual({ rateLimit: { minMessageIntervalMs: 9000 } });
   });
 
-  it("in a store with a proxied account, login without --account is refused before anything runs", async () => {
+  it("with several accounts and one proxied, login without naming one is refused before anything runs", async () => {
     await seedAccount({ proxy: PROXY });
+    await seedSecondAccount();
     const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as never);
 
     await loginCommand({ store: h.storePath, salesnav: false });
@@ -187,6 +214,7 @@ describe("login: account proxy", () => {
     ["--cdp-url", { cdpUrl: "ws://127.0.0.1:9222" }],
   ])("the same refusal applies to %s", async (_flag, extra) => {
     await seedAccount({ proxy: PROXY });
+    await seedSecondAccount();
     const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as never);
 
     await loginCommand({ store: h.storePath, salesnav: false, ...extra });
@@ -194,6 +222,79 @@ describe("login: account proxy", () => {
     expect(exit).toHaveBeenCalledWith(1);
     expect(h.buildApiClient).not.toHaveBeenCalled();
     expect(h.runCdpLogin).not.toHaveBeenCalled();
+  });
+
+  it("ALLMAN_ACCOUNT names the account just as --account does", async () => {
+    await seedAccount({ proxy: PROXY });
+    await seedSecondAccount();
+    process.env.ALLMAN_ACCOUNT = "synth-person";
+
+    await loginCommand({ store: h.storePath, salesnav: false });
+
+    expect(h.runLogin).toHaveBeenCalledWith(expect.objectContaining({ proxy: PROXY }));
+    for (const call of h.buildApiClient.mock.calls) expect(call[2]).toEqual(PROXY);
+  });
+
+  it("a store's only account is the default: `start`-style login with no name uses its proxy", async () => {
+    await seedAccount({ proxy: PROXY });
+
+    await loginCommand({ store: h.storePath, salesnav: false }); // what `allman start` calls
+
+    expect(h.runLogin).toHaveBeenCalledWith(
+      expect.objectContaining({ proxy: PROXY, existingCookieJar: null }) // proxy only, no cookies
+    );
+    for (const call of h.buildApiClient.mock.calls) expect(call[2]).toEqual(PROXY);
+  });
+
+  it("the default account's identity is never assumed for an unnamed login", async () => {
+    await seedAccount({ proxy: PROXY });
+    h.runLogin.mockResolvedValue({
+      success: true,
+      profileUrn: null,
+      name: null,
+      headline: null,
+      profileUrl: null,
+      imageUrl: null,
+      cookieJar: JAR,
+    });
+    h.getMyProfile.mockResolvedValue(null);
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as never);
+
+    await loginCommand({ store: h.storePath, salesnav: false });
+
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(logged()).toMatch(/Could not determine LinkedIn profile ID/);
+    expect(logged()).not.toMatch(/assuming it is the existing account/);
+  });
+
+  it("local flow: a proxy failure while identifying the session is not papered over", async () => {
+    await seedAccount({ proxy: PROXY });
+    h.runLogin.mockResolvedValue({
+      success: true,
+      profileUrn: null,
+      name: null,
+      headline: null,
+      profileUrl: null,
+      imageUrl: null,
+      cookieJar: { cookies: [{ key: "li_at", value: "NEW", domain: ".linkedin.com", path: "/" }] },
+    });
+    h.getMyProfile.mockRejectedValue(
+      Object.assign(
+        new Error("Could not reach LinkedIn through the account proxy proxy.example:8080"),
+        {
+          code: "PROXY_ERROR",
+        }
+      )
+    );
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as never);
+    const before = await readFile(join(h.storePath, ME_ID, "COOKIES.json"), "utf8");
+
+    await loginCommand({ store: h.storePath, account: "synth-person", salesnav: false });
+
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(logged()).toMatch(/account proxy proxy\.example:8080/);
+    expect(logged()).not.toMatch(/assuming it is the existing account/);
+    expect(await readFile(join(h.storePath, ME_ID, "COOKIES.json"), "utf8")).toBe(before);
   });
 
   it("naming a new account in that store is allowed, and runs unproxied", async () => {
@@ -382,6 +483,21 @@ describe("login: imported cookies (no browser)", () => {
     expect(exit).toHaveBeenCalledWith(1);
     expect(logged()).toMatch(/account proxy proxy\.example:8080/);
     expect(await readFile(join(h.storePath, ME_ID, "COOKIES.json"), "utf8")).toBe(before);
+  });
+
+  it("warns when an imported session belongs to a proxied account that was not named", async () => {
+    await seedAccount({ proxy: PROXY });
+    await writeFile(cookieFile(), session);
+
+    await loginCommand({
+      store: h.storePath,
+      account: "wrong-name",
+      salesnav: false,
+      cookies: cookieFile(),
+    });
+
+    expect(logged()).toMatch(/saved proxy \(proxy\.example:8080\) but this login did not use it/);
+    expect(logged()).toMatch(/identity lookup went direct/);
   });
 
   it("a missing cookie file is reported by name", async () => {

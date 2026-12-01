@@ -44,6 +44,11 @@ const LOGGED_IN_URL = /^https:\/\/([a-z0-9-]+\.)?linkedin\.com\/(feed|in\/|messa
 const DEFAULT_CALL_TIMEOUT_MS = 15_000;
 /** How often to re-check our own tab when the user appears to have logged in elsewhere. */
 const RECHECK_OWN_TAB_MS = 5_000;
+/**
+ * …and how many times. Re-opening /login reloads the form, so a stale session
+ * sitting in another tab must not keep wiping what the user is typing.
+ */
+const MAX_OWN_TAB_RECHECKS = 3;
 
 function isLinkedInDomain(domain: string | undefined): boolean {
   const d = (domain ?? "").replace(/^\./, "").toLowerCase();
@@ -73,16 +78,16 @@ interface PlatformWebSocket {
 
 const connectPlatformWebSocket: CdpConnect = (wsUrl) =>
   new Promise((resolve, reject) => {
-    const handshakeTimer = setTimeout(
-      () => reject(new Error("timed out opening the WebSocket")),
-      DEFAULT_CALL_TIMEOUT_MS
-    );
     const Ctor = (globalThis as { WebSocket?: new (url: string) => PlatformWebSocket }).WebSocket;
     if (!Ctor) {
       reject(new Error("this runtime has no WebSocket (needs Bun, or Node 22+)"));
       return;
     }
     const ws = new Ctor(wsUrl);
+    const handshakeTimer = setTimeout(() => {
+      reject(new Error("timed out opening the WebSocket"));
+      ws.close(); // don't leave the half-open socket behind
+    }, DEFAULT_CALL_TIMEOUT_MS);
     let opened = false;
     ws.addEventListener("open", () => {
       opened = true;
@@ -323,17 +328,29 @@ export async function runCdpLogin(options: CdpLoginOptions): Promise<AuthResult>
     let cookies: CdpCookie[] = [];
     let loggedIn = false;
     let lastRecheck = 0;
+    let rechecks = 0;
     while (Date.now() < deadline) {
       cookies = await getLinkedInCookies(cdp);
+      const tabs = await tabUrls(cdp);
+      if (!tabs.some((t) => t.targetId === targetId)) {
+        // Our tab is where the login is confirmed; without it we would only
+        // sit here until the timeout and then call it one.
+        targetId = null;
+        return failure("The login tab was closed before login completed. Please try again.");
+      }
       if (hasSession(cookies)) {
-        const tabs = await tabUrls(cdp);
         if (tabs.some((t) => t.targetId === targetId && LOGGED_IN_URL.test(t.url))) {
           loggedIn = true;
           break;
         }
         const elsewhere = tabs.some((t) => t.targetId !== targetId && LOGGED_IN_URL.test(t.url));
-        if (elsewhere && Date.now() - lastRecheck >= recheckOwnTabMs) {
+        if (
+          elsewhere &&
+          rechecks < MAX_OWN_TAB_RECHECKS &&
+          Date.now() - lastRecheck >= recheckOwnTabMs
+        ) {
           lastRecheck = Date.now();
+          rechecks += 1;
           await cdp.send("Page.navigate", { url: LOGIN_URL }, sessionId);
         }
       }

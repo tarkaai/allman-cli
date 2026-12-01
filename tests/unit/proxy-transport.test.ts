@@ -161,6 +161,11 @@ describe("per-account proxy: NO_PROXY cannot exempt LinkedIn", () => {
       expect(noProxyMatch(host, { NO_PROXY: value }), value).toBeNull();
     }
     expect(noProxyMatch("10.1.2.3", { NO_PROXY: "10.0.0.0/8" })).not.toBeNull();
+    // IPv6 literals: bare, bracketed, bracketed with a port
+    for (const value of ["::1", "[::1]", "[::1]:8443"]) {
+      expect(noProxyMatch("[::1]", { NO_PROXY: value }), value).not.toBeNull();
+    }
+    expect(noProxyMatch("[::1]", { NO_PROXY: "[::2]" })).toBeNull();
   });
 
   it("an account without a proxy is unaffected by NO_PROXY", async () => {

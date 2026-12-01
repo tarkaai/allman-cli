@@ -172,6 +172,33 @@ describe("runCdpLogin", () => {
     ]);
   });
 
+  it("fails at once if its own tab is closed, rather than waiting out the timeout", async () => {
+    browser.onCommand = (method) => {
+      if (method === "Target.attachToTarget") browser.tabs.delete("tab-1"); // user closed it
+    };
+    const started = Date.now();
+
+    const result = await login({ timeoutMs: 60_000 });
+
+    expect(result).toMatchObject({ success: false });
+    expect(result.error).toMatch(/login tab was closed/);
+    expect(result.error).not.toMatch(/timed out/);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(browser.calls.some((c) => c.method === "Target.closeTarget")).toBe(false);
+  });
+
+  it("stops re-opening the login page after a few tries, so it cannot keep wiping the form", async () => {
+    browser.cookies.push(
+      { name: "li_at", value: "STALE", domain: ".www.linkedin.com" },
+      { name: "JSESSIONID", value: '"ajax:1"', domain: ".www.linkedin.com" }
+    );
+    browser.tabs.set("preexisting", "https://www.linkedin.com/feed/");
+
+    await login({ timeoutMs: 300, recheckOwnTabMs: 5 });
+
+    expect(browser.calls.filter((c) => c.method === "Page.navigate")).toHaveLength(3);
+  });
+
   it("stale session cookies plus an unrelated LinkedIn tab are not a login", async () => {
     // e.g. someone's everyday Chrome: old cookies, a profile page left open.
     browser.cookies.push(

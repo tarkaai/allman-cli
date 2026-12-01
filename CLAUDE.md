@@ -154,8 +154,10 @@ account's cookies. The rules, enforced by `tests/unit/proxy-transport.test.ts`:
   not "session expired" / "rate limited".
 - `login --proxy` merges into `config.json` (never replace the file: rate limits and
   the git remote live there); `--no-proxy` removes it.
-- `login` can't know the account (hence its proxy) before the session exists. In a
-  store with any proxied account it refuses to run without `--account`.
+- `login` can't know the account (hence its proxy) before the session exists. The
+  account is `--account`, else `$ALLMAN_ACCOUNT`, else the store's only account (proxy
+  only — its cookies/identity are never assumed). With several accounts, any of them
+  proxied, and none named, it refuses to run.
 
 ### Login flows (browser-agnostic)
 `login` only needs a cookie jar, so `commands/login.ts` talks to a `LoginFlow`
