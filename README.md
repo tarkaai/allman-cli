@@ -86,23 +86,46 @@ All commands accept these flags:
 
 ### `allman login`
 
-Authenticate with LinkedIn. Opens a headed Chromium browser. Complete the login in the browser window; cookies are captured automatically.
+Authenticate with LinkedIn. All `login` needs is the session's cookies, so it is agnostic about where the login happens. Pick a flow:
+
+| Flow | Flag | What happens | Needs locally |
+|------|------|--------------|---------------|
+| **Local browser** (default) | — | Opens a headed Chromium window; you log in there. | Playwright's Chromium |
+| **Remote browser** | `--cdp-url <url>` | Attaches over the Chrome DevTools Protocol to a browser running somewhere else — a hosted provider such as Browserbase, Browserless or Steel, or any Chromium-family browser started with `--remote-debugging-port`. You log in through that browser's own window / live view. | Nothing |
+| **Cookie import** | `--cookies <file>` | Imports cookies from a login done anywhere, by any means. No browser involved. | Nothing |
 
 ```bash
+# Local browser
 allman login
 allman login --account your-account
 allman login --proxy host:port
 allman login --proxy host:port:username:password
+
+# Remote browser over CDP
+allman login --cdp-url 'wss://<your-provider-connect-url>'     # hosted browser session
+allman login --cdp-url http://127.0.0.1:9222                   # chrome --remote-debugging-port=9222
+
+# Cookies from any other login flow
+allman login --cookies cookies.json
+some-tool-that-prints-cookies | allman login --cookies -
 ```
 
-On success, writes `AUTH.json` and `COOKIES.json` to the store and creates a slug symlink for the account.
+On success, writes `AUTH.json` and `COOKIES.json` to the store and creates a slug symlink for the account. The remote and cookie flows don't scrape a profile; the account is identified through the API after the session is captured.
+
+**Remote browser (`--cdp-url`).** Create a browser session with your provider and pass its CDP connect URL (`ws://`, `wss://`, or an `http(s)://` debugging endpoint). The CLI opens a tab on the LinkedIn login page, waits (5 minutes by default, `LOGIN_TIMEOUT_MS`) until that tab is on a logged-in LinkedIn page, reads the LinkedIn cookies, closes only its own tab, and detaches — it never shuts the browser down. If you log in in a different tab, it re-checks through its own. It only reads cookies from the remote browser and never writes any, so an existing session there is left alone. It speaks raw CDP, so no Playwright or local Chromium is required. Connect URLs usually embed an API key; the CLI prints only the scheme and host. `ALLMAN_CDP_URL` sets the endpoint without a flag.
+
+**Cookie import (`--cookies`).** Accepts, auto-detected: a JSON cookie array (Playwright, Puppeteer, CDP, browser-extension exports), a Playwright `storageState` / tough-cookie object with a `cookies` array, a Netscape `cookies.txt`, or a raw `Cookie:` header value. Only `linkedin.com` cookies are kept; an unexpired `li_at` and `JSESSIONID` are required. Use `-` to read from stdin. If LinkedIn does not confirm who the session belongs to, nothing is saved. This is the escape hatch for browsers that don't speak CDP (Firefox, Safari) and for login automation you run yourself.
 
 **Options:**
 
 | Flag | Description |
 |------|-------------|
 | `--account <slug>` | Account name to create or re-authenticate |
-| `--proxy <host:port[:user:pass]>` | HTTP proxy for this account (saved to `config.json`) |
+| `--proxy <spec>` | HTTP proxy for this account, saved to `config.json`. `host:port`, `host:port:user:pass`, or `http://user:pass@host:port`. See [Proxy support](#proxy-support). |
+| `--no-proxy` | Remove the account's saved proxy |
+| `--cdp-url <url>` | Log in with a remote browser over CDP instead of launching one |
+| `--cookies <file>` | Log in by importing cookies (`-` for stdin) |
+| `--no-salesnav` | Skip the optional Sales Navigator seat capture (browser flows) |
 
 ---
 
@@ -877,6 +900,8 @@ Per-conversation: if you sent a message in a conversation, that conversation's r
 | `ALLMAN_ACCOUNT` | Default account slug (used when `--account` is not specified) |
 | `ALLMAN_SEARCH_CLUSTERS_QID` | Override the flagship people-search queryId (otherwise auto-discovered + cached) |
 | `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` | Use an existing Chromium binary for login |
+| `ALLMAN_CDP_URL` | Log in with a remote browser at this CDP endpoint (same as `login --cdp-url`) |
+| `LOGIN_TIMEOUT_MS` | How long `login` waits for you to finish logging in (default 300000) |
 
 ---
 
@@ -926,7 +951,28 @@ Every API request uses the stored cookie jar. After each response, `Set-Cookie` 
 
 ### Proxy support
 
-Configured per account via `config.json`. Applied to all API calls for that account (not to the Playwright login browser, which uses system settings).
+A proxy is configured **per account** (`allman login --proxy …`, stored in that account's `config.json`). Once set, it is used by every path that carries the account's session — and it is never bypassed: if the proxy is unreachable or rejects its credentials, the command fails with an error naming the proxy (`PROXY_ERROR`) instead of quietly connecting from your own IP.
+
+| Path | Commands | Uses the account proxy |
+|------|----------|------------------------|
+| LinkedIn API calls | every command that calls the LinkedIn API — `sync`, `send`, `read`, `react`, `people`, `connections`, `connections-of`, `enrich`, `connect`, `whoami`, … | Yes |
+| Live event stream and its 60s heartbeat | `listen`, `start` | Yes |
+| Attachment download | `media`, `sync` | Yes |
+| Attachment upload | `send --audio` / `--file` | Yes |
+| Login browser — local | `login` | Yes — Chromium is launched through the proxy |
+| Identity lookups during login | `login` (all flows) | Yes, when the account is known up front (`--account` or `--proxy`) — see the note below |
+| Headless queryId discovery | `connections-of` on the flagship backend | Yes — both the headless browser and the bundle fetch |
+| Login browser — remote | `login --cdp-url` | **No** — a remote browser's network path belongs to its provider. Configure the same proxy there. The CLI warns when an account proxy is set. |
+| Cookie import | `login --cookies` | n/a — makes no browser traffic; the identity lookup that follows is proxied |
+
+Notes:
+
+- Only HTTP proxies (`CONNECT` tunnelling) are supported; SOCKS is not. TLS to LinkedIn is verified end-to-end through the tunnel, so the proxy cannot read the session. A TLS-intercepting proxy will therefore fail.
+- **Name the account when logging in.** Until a login finishes the CLI can't tell which account it is, so it can't know which proxy applies. If the store has several accounts and any of them has a saved proxy, `allman login` without an account is refused; use `--account <slug>` or `ALLMAN_ACCOUNT` (an existing account's proxy is then used for the browser and the identity lookup), or `--account <new-name>` for a new account. A store with a single account needs no flag: that account is the default, and its proxy is used. If the session turns out to belong to a different, proxied account than the one named, the CLI warns that this login ran without that proxy.
+- **`NO_PROXY` is refused, not obeyed.** If `NO_PROXY` / `no_proxy` in the environment covers the LinkedIn host (`*`, `linkedin.com`, `.linkedin.com`, …), requests for a proxied account are not sent and the error says why. The runtime would otherwise route them around the proxy. `HTTP_PROXY` / `HTTPS_PROXY` do not override or stack on top of an account proxy.
+- When the proxy itself refuses a connection (blocked destination, quota, bad credentials), the error says the proxy refused it — it is not reported as an expired LinkedIn session or a LinkedIn rate limit.
+- `allman login --no-proxy --account <slug>` removes it. `allman status` shows the proxy host and port (never credentials).
+- The proxy username and password are stored in `config.json`, which is committed to the store's git repo — keep that repo private.
 
 ---
 

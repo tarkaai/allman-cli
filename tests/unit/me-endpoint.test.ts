@@ -56,4 +56,17 @@ describe("getMyProfile", () => {
       url: "https://www.linkedin.com/voyager/api/me",
     });
   });
+
+  it("does not swallow a proxy failure — that is not the same as 'unknown session'", async () => {
+    const proxyDown = Object.assign(
+      new Error("Could not reach LinkedIn through the account proxy"),
+      {
+        code: "PROXY_ERROR",
+      }
+    );
+    const client = {
+      request: vi.fn().mockRejectedValue(proxyDown),
+    } as unknown as LinkedInApiClient;
+    await expect(getMyProfile(client)).rejects.toBe(proxyDown);
+  });
 });

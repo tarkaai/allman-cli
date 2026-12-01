@@ -60,10 +60,24 @@ program
 
 program
   .command("login")
-  .description("Authenticate with LinkedIn (opens a browser window)")
+  .description(
+    "Authenticate with LinkedIn (local browser by default; --cdp-url or --cookies for other flows)"
+  )
   .option("-a, --account <slug>", "account name to create or re-authenticate")
   .option("-s, --store <path>", "store directory")
-  .option("--proxy <host:port[:user:pass]>", "HTTP proxy for this account")
+  .option(
+    "--proxy <host:port[:user:pass]>",
+    "HTTP proxy for this account (login browser + all LinkedIn traffic)"
+  )
+  .option("--no-proxy", "remove this account's saved proxy")
+  .option(
+    "--cdp-url <url>",
+    "log in with a remote browser over CDP (Browserbase, Browserless, any Chrome) instead of a local one"
+  )
+  .option(
+    "--cookies <file>",
+    "log in by importing LinkedIn cookies (JSON, cookies.txt, or Cookie header; - for stdin)"
+  )
   .option("--no-salesnav", "skip the optional Sales Navigator seat capture")
   .option("--json", "output as JSON")
   .action(async (opts, cmd) => {
@@ -71,7 +85,10 @@ program
     await loginCommand({
       account: opts.account ?? globalOpts.account,
       store: opts.store ?? globalOpts.store,
-      proxy: opts.proxy,
+      // string = set this proxy, false = --no-proxy, anything else = leave as is
+      proxy: typeof opts.proxy === "string" || opts.proxy === false ? opts.proxy : undefined,
+      cdpUrl: opts.cdpUrl,
+      cookies: opts.cookies,
       salesnav: opts.salesnav,
       json: opts.json ?? globalOpts.json,
     });

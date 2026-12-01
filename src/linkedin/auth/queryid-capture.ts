@@ -18,9 +18,11 @@
  * Flagship-only; unrelated to the Sales Navigator seat.
  */
 
+import axios from "axios";
 import * as output from "../../utils/output.js";
 import type { LinkedInApiClient } from "../api/client.js";
 import { isPeopleSearchClustersQueryId } from "../api/endpoints/people-search.js";
+import { toPlaywrightProxy } from "../api/proxy.js";
 
 const HASH_RX = /voyagerSearchDashClusters\.[a-f0-9]{32}/g;
 const SEARCH_URL = "https://www.linkedin.com/search/results/people/?keywords=a";
@@ -71,12 +73,19 @@ function jarToPlaywrightCookies(cookieJar: unknown): Array<Record<string, unknow
  * Discover the candidate `voyagerSearchDashClusters.<hash>` queryIds by loading
  * people-search headlessly and grepping the large query-manifest chunk(s).
  */
-async function discoverCandidates(cookieJar: unknown): Promise<string[]> {
+async function discoverCandidates(
+  cookieJar: unknown,
+  apiClient: LinkedInApiClient
+): Promise<string[]> {
   const { chromium } = await import("playwright");
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  // The headless browser carries the account's cookies, so it must use the
+  // account's proxy like every other request made with them.
+  const proxy = toPlaywrightProxy(apiClient.getProxy());
   const browser = await chromium.launch({
     headless: true,
     ...(executablePath ? { executablePath } : {}),
+    ...(proxy ? { proxy } : {}),
     args: ["--no-sandbox", "--disable-blink-features=AutomationControlled"],
   });
   const chunks = new Map<string, number>(); // url -> content-length
@@ -121,7 +130,12 @@ async function discoverCandidates(cookieJar: unknown): Promise<string[]> {
     if (fetches >= MAX_CHUNK_FETCHES) break;
     fetches += 1;
     try {
-      const text = await (await fetch(url)).text();
+      const { data: text } = await axios.get<string>(url, {
+        responseType: "text",
+        timeout: 60_000,
+        maxContentLength: Number.POSITIVE_INFINITY,
+        ...apiClient.transportConfig(url),
+      });
       for (const m of text.matchAll(HASH_RX)) candidates.add(m[0]);
     } catch {
       /* skip unreachable chunk */
@@ -143,7 +157,7 @@ export async function captureSearchClustersQueryId(
   output.info("Discovering flagship people-search queryId (headless, one-time)...");
   let candidates: string[];
   try {
-    candidates = await discoverCandidates(cookieJar);
+    candidates = await discoverCandidates(cookieJar, apiClient);
   } catch (err) {
     output.debug(`queryId discovery failed: ${String((err as Error).message)}`);
     return null;

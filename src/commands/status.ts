@@ -1,4 +1,5 @@
 import { isAuthenticated, loadCookieJar } from "../linkedin/api/cookies.js";
+import { describeProxy } from "../linkedin/api/proxy.js";
 import { resolveStorePath, Store } from "../store/index.js";
 import { info, printData } from "../utils/output.js";
 
@@ -39,7 +40,7 @@ export async function statusCommand(options: StatusOptions): Promise<void> {
         cookiesValid: hasValidCookies,
         cookiesUpdatedAt: record.cookiesUpdatedAt,
         lastSyncAt: record.lastSyncAt,
-        proxy: config.proxy ? `${config.proxy.host}:${config.proxy.port}` : null,
+        proxy: config.proxy ? describeProxy(config.proxy) : null,
         storePath,
       };
     })
