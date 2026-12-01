@@ -123,3 +123,68 @@ describe("connections-of storage", () => {
     expect((await stat(file)).isFile()).toBe(true);
   });
 });
+
+describe("invitations: lookup + withdraw log", () => {
+  const inv = {
+    inviteeId: "ACoAAB0000000000000000000000000000000009",
+    inviteeUrn: "urn:li:fsd_profile:ACoAAB0000000000000000000000000000000009",
+    publicIdentifier: "example-invitee",
+    note: null,
+    invitationUrn: "urn:li:fsd_invitation:7000000000000000000",
+    sentAt: "2026-06-01T00:00:00.000Z",
+  };
+
+  it("findInvitation resolves by invitee id and by slug symlink", async () => {
+    await cstore.recordInvitation(inv);
+    expect(await cstore.findInvitation(inv.inviteeId)).toEqual(inv);
+    expect(await cstore.findInvitation("example-invitee")).toEqual(inv);
+    expect(await cstore.findInvitation("nobody")).toBeNull();
+  });
+
+  it("findInvitation never reads outside invitations/", async () => {
+    await cstore.recordInvitation(inv);
+    expect(await cstore.findInvitation(`../invitations/${inv.inviteeId}.json`)).toBeNull();
+    expect(await cstore.findInvitation("")).toBeNull();
+  });
+
+  it("re-recording with withdrawnAt keeps the slug symlink valid", async () => {
+    await cstore.recordInvitation(inv);
+    await cstore.recordInvitation({ ...inv, withdrawnAt: "2026-11-30T00:00:00.000Z" });
+    expect((await cstore.findInvitation("example-invitee"))?.withdrawnAt).toBe(
+      "2026-11-30T00:00:00.000Z"
+    );
+  });
+
+  it("appendWithdrawAttempt appends one JSON line per attempt", async () => {
+    const base = {
+      target: "example-invitee",
+      inviteeId: inv.inviteeId,
+      publicIdentifier: "example-invitee",
+      invitationUrn: inv.invitationUrn,
+      source: "store" as const,
+      statusCode: null,
+    };
+    await cstore.appendWithdrawAttempt({
+      ...base,
+      at: "2026-11-30T00:00:00.000Z",
+      ok: false,
+      reason: "rejected",
+      message: "Failed to withdraw invitation (response code: null)",
+    });
+    await cstore.appendWithdrawAttempt({
+      ...base,
+      at: "2026-11-30T00:01:00.000Z",
+      ok: true,
+      reason: null,
+      message: null,
+    });
+    const lines = (await readFile(join(accountDir, "invitations", "withdrawals.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(lines.map((l) => [l.ok, l.reason])).toEqual([
+      [false, "rejected"],
+      [true, null],
+    ]);
+  });
+});

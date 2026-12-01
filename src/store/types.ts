@@ -41,6 +41,8 @@ export interface AccountRateState {
   lastMessageSentAt: number;
   /** Unix ms timestamp of the last outbound connection invitation. */
   lastInviteSentAt?: number;
+  /** Unix ms timestamp of the last invitation withdraw. */
+  lastWithdrawAt?: number;
   /**
    * Rolling-window quota ledgers (unix ms timestamps, pruned to their window).
    * Persisted so per-day/per-hour caps survive process restarts.
@@ -75,6 +77,8 @@ export interface AccountConfig {
     minMessageIntervalMs: number;
     /** Minimum ms between outbound connection invitations. Default: 60000 (1/min). */
     minInviteIntervalMs?: number;
+    /** Minimum ms between invitation withdraws. Default: 5000. */
+    minWithdrawIntervalMs?: number;
     /**
      * Volume caps for the two sensitive endpoints. Defaults are seat-aware —
      * with a Sales Navigator seat: 100 enrichments/hour, 40 invites/day;

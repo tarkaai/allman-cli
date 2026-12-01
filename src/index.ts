@@ -35,6 +35,7 @@ import { statusCommand } from "./commands/status.js";
 import { storeCommitCommand, storePathCommand, storeStatusCommand } from "./commands/store-cmd.js";
 import { syncCommand } from "./commands/sync.js";
 import { whoamiCommand } from "./commands/whoami.js";
+import { withdrawCommand } from "./commands/withdraw.js";
 import { error as printError, setDebugMode, setJsonMode } from "./utils/output.js";
 import { parseFilterFlags } from "./utils/salesnav-filters.js";
 
@@ -702,6 +703,31 @@ program
       store: opts.store ?? globalOpts.store,
       json: opts.json ?? globalOpts.json,
       note: opts.note,
+      dryRun: opts.dryRun === true,
+    });
+  });
+
+// ---------------------------------------------------------------------------
+// withdraw — withdraw a pending connection invitation
+// ---------------------------------------------------------------------------
+
+program
+  .command("withdraw <target>")
+  .description(
+    "Withdraw a pending connection invitation you sent\n" +
+      "  <target> can be a LinkedIn slug, URL, or profile URN\n" +
+      "  LinkedIn blocks re-inviting the same person for up to 3 weeks; a withdraw can't be undone"
+  )
+  .option("-a, --account <slug>", "account to use")
+  .option("-s, --store <path>", "store directory")
+  .option("--dry-run", "find the invitation and preview, without withdrawing")
+  .option("--json", "output as JSON")
+  .action(async (target: string, opts, cmd) => {
+    const globalOpts = cmd.parent?.opts() ?? {};
+    await withdrawCommand(target, {
+      account: opts.account ?? globalOpts.account,
+      store: opts.store ?? globalOpts.store,
+      json: opts.json ?? globalOpts.json,
       dryRun: opts.dryRun === true,
     });
   });

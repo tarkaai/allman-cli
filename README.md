@@ -691,7 +691,7 @@ allman connect sarah-chen --note "Hi Sarah — loved your talk on X."
 allman connect https://www.linkedin.com/in/sarah-chen --note "..." --dry-run  # preview, don't send
 ```
 
-Sent invitations are stored under `{myProfileId}/invitations/{inviteeId}.json`.
+Sent invitations are stored under `{myProfileId}/invitations/{inviteeId}.json`. To take one back, see [`allman withdraw`](#allman-withdraw-target) — after a withdraw, `connect` refuses to re-invite that person for three weeks, which is how long LinkedIn blocks it.
 
 **Options:**
 
@@ -704,6 +704,52 @@ Sent invitations are stored under `{myProfileId}/invitations/{inviteeId}.json`.
 allman also caps invitations locally — **40/day** with a Sales Navigator seat, **10/day** without — persisted across runs. See [Rate limits](#rate-limits).
 
 > LinkedIn caps invitations server-side too — free accounts limit invitations *with a note* (~5/month) and have weekly invite caps. A 403 from this command usually means you've hit one of those limits.
+
+---
+
+### `allman withdraw <target>`
+
+Withdraw a pending connection invitation you sent. `<target>` = a LinkedIn slug, URL, or profile URN. It works for any pending invitation, whether it was sent with `allman connect`, from linkedin.com, or from the mobile app.
+
+```bash
+allman withdraw sarah-chen                              # withdraw the pending invitation
+allman withdraw https://www.linkedin.com/in/sarah-chen --dry-run   # find it and preview, don't withdraw
+allman withdraw sarah-chen --json                       # machine-readable result (also on failure)
+```
+
+**LinkedIn's rules for withdrawing** ([LinkedIn Help: Withdraw sent invitations](https://www.linkedin.com/help/linkedin/answer/a568295)):
+
+- You can withdraw an invitation any time **before it is accepted**. Once accepted, the person is a connection — removing a connection is a different action that allman does not do.
+- The recipient is **not notified**, and withdrawing stops LinkedIn's reminder emails to them.
+- You **can't send a new invitation to the same member for up to three weeks**. `allman connect` knows this: it refuses to re-invite someone inside that window and tells you the date it reopens.
+- A withdrawn invitation **can't be restored**.
+- There is **no bulk withdraw**. This command withdraws one invitation per run, spaced at least 5s apart (`rateLimit.minWithdrawIntervalMs`).
+
+**How it finds the invitation.** An invitation sent with `allman connect` is already in `invitations/`, so the withdraw is one request. Otherwise allman pages through your *Sent invitations* list (the one at `linkedin.com/mynetwork/invitation-manager/sent/`, 10 per page, newest first, 1–3s between pages) until it finds the person, so an old invitation in a long list takes a little while. `--dry-run` does the lookup and stops.
+
+**What gets stored.** On success the invitation record (`{myProfileId}/invitations/{inviteeId}.json`, created if allman didn't send the invitation) gets a `withdrawnAt` timestamp. **Every attempt, failed ones included**, is appended to `{myProfileId}/invitations/withdrawals.jsonl` and committed:
+
+```json
+{"at":"2026-12-01T05:22:02.280Z","target":"sarah-chen","ok":false,"inviteeId":null,"publicIdentifier":"sarah-chen","invitationUrn":null,"source":null,"reason":"not_pending","message":"No pending invitation to sarah-chen among your 89 sent invitation(s) — …","statusCode":null}
+```
+
+A failed withdraw exits non-zero. `reason` is one of:
+
+| `reason` | Meaning |
+|----------|---------|
+| `not_pending` | No pending invitation to this person in your sent list — it was accepted, already withdrawn, or never sent |
+| `already_connected` | The person is in your local `connections/` store, so the invitation was accepted |
+| `rejected` | LinkedIn answered but did not confirm the withdraw (its message is in `message`) |
+| `request_failed` | HTTP, session, proxy, or network failure (`statusCode` when there is one) |
+
+**Options:**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--dry-run` | — | Find the invitation and show what would be withdrawn, without withdrawing |
+| `--json` | — | Output as JSON |
+
+> LinkedIn reports success when asked to withdraw an invitation that is no longer pending, so for an invitation recorded by `allman connect` a ✓ means "not pending any more", not necessarily "withdrawn just now".
 
 ---
 
@@ -757,7 +803,7 @@ The store is a git repository. All message history is committed; session-sensiti
 │   ├── companies/                    # `allman companies` output (+ slug symlinks)
 │   ├── connections-salesnav/         # `allman connections --salesnav` output
 │   │   └── {memberId}.json           # includes title, company, location, about
-│   ├── invitations/                  # `allman connect` output (sent requests)
+│   ├── invitations/                  # `allman connect` / `withdraw`: sent requests + withdrawals.jsonl
 │   │   ├── {inviteeId}.json          # one record per sent invitation
 │   │   └── {slug} -> {inviteeId}.json    # symlink: slug → invitation record
 │   ├── connections-of/               # `allman connections-of` output
