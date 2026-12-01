@@ -9,33 +9,67 @@
  *   .allman/conversations/sarah-chen/RECORD.json
  */
 
-const LINKEDIN_PROFILE_PATTERN = /(?:https?:\/\/)?(?:www\.)?linkedin\.com\/in\/([a-zA-Z0-9_-]+)\/?/;
+/**
+ * A LinkedIn profile URL, anchored: optional scheme, any linkedin.com
+ * subdomain, then `/in/<segment>`. The segment is captured WHOLE — up to the
+ * next `/`, `?`, `#` or the end — and validated afterwards, so a slug we don't
+ * understand is refused instead of silently cut short (`/in/josé-garcia` used
+ * to come back as `jos`, which can be somebody else).
+ */
+const LINKEDIN_PROFILE_PATTERN =
+  /^(?:https?:\/\/)?(?:[a-z0-9-]+\.)*linkedin\.com\/in\/([^/?#\s]*)/i;
+
+/** Letters, digits and combining marks in any script, plus `-` and `_`. */
+const SLUG_PATTERN = /^[\p{L}\p{N}\p{M}_-]{1,200}$/u;
 
 /**
- * Extract the profile slug from a LinkedIn profile URL or return the input
- * unchanged if it already looks like a slug (no URL characters).
+ * The one canonical form of a LinkedIn public identifier, used wherever a slug
+ * becomes a lookup key, a comparison, or a file name in the store:
+ * percent-decoded, Unicode NFC, lowercased. Returns null for anything that is
+ * not a whole, well-formed slug (empty, a path, dots, spaces, bad escapes…),
+ * so callers never act on a guess.
+ */
+export function normalizeSlug(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  let s = raw.trim();
+  if (s.includes("%")) {
+    try {
+      s = decodeURIComponent(s);
+    } catch {
+      return null;
+    }
+  }
+  s = s.normalize("NFC").toLowerCase();
+  return SLUG_PATTERN.test(s) ? s : null;
+}
+
+/**
+ * Extract the profile slug from a LinkedIn profile URL, or normalize the input
+ * if it is already a bare slug. The result is always `normalizeSlug`-canonical.
  *
- * Throws if the input is a LinkedIn URL but does not match the /in/ pattern.
+ * Throws if the input is neither: a non-LinkedIn URL, or a LinkedIn URL / bare
+ * word whose slug is not well-formed. Never returns a truncated slug.
  */
 export function slugFromUrl(input: string): string {
-  // Already a slug (no slashes, no dots that suggest a domain)
-  if (!input.includes("/") && !input.includes(".")) {
-    return input.toLowerCase();
-  }
-
-  const match = input.match(LINKEDIN_PROFILE_PATTERN);
-  if (!match?.[1]) {
+  const trimmed = input.trim();
+  // A bare slug has no slashes and no dots (a dot suggests a domain).
+  const candidate =
+    !trimmed.includes("/") && !trimmed.includes(".")
+      ? trimmed
+      : trimmed.match(LINKEDIN_PROFILE_PATTERN)?.[1];
+  const slug = normalizeSlug(candidate);
+  if (!slug) {
     throw new Error(
       `Could not extract a LinkedIn profile slug from: "${input}". ` +
         `Expected a URL like https://linkedin.com/in/sarah-chen or just "sarah-chen".`
     );
   }
-  return match[1].toLowerCase();
+  return slug;
 }
 
-/** Return true if the input looks like a LinkedIn profile URL. */
+/** Return true if the input is a LinkedIn profile URL with a well-formed slug. */
 export function isLinkedInUrl(input: string): boolean {
-  return LINKEDIN_PROFILE_PATTERN.test(input);
+  return slugFromLinkedInUrl(input) !== null;
 }
 
 /** Build a full LinkedIn profile URL from a slug. */
@@ -68,9 +102,8 @@ export function conversationSlug(title: string, isGroup: boolean): string {
 
 /**
  * Extract a LinkedIn profile slug from a profile URL.
- * Returns null if the URL doesn't match.
+ * Returns null if it is not a profile URL or the slug is not well-formed.
  */
 export function slugFromLinkedInUrl(url: string): string | null {
-  const match = url.match(LINKEDIN_PROFILE_PATTERN);
-  return match?.[1]?.toLowerCase() ?? null;
+  return normalizeSlug(url.trim().match(LINKEDIN_PROFILE_PATTERN)?.[1]);
 }

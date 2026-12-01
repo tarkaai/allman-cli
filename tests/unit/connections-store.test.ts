@@ -2,7 +2,7 @@
  * ConnectionsStore: per-connection files + slug symlinks, idempotent upserts.
  * Uses a real temp directory (no git). Synthetic ids/slugs.
  */
-import { mkdtemp, readFile, readlink, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -121,5 +121,117 @@ describe("connections-of storage", () => {
       "ACwAAB0000000000000000000000000000000005.json"
     );
     expect((await stat(file)).isFile()).toBe(true);
+  });
+});
+
+describe("invitations: lookup + withdraw log", () => {
+  const inv = {
+    inviteeId: "ACoAAB0000000000000000000000000000000009",
+    inviteeUrn: "urn:li:fsd_profile:ACoAAB0000000000000000000000000000000009",
+    publicIdentifier: "example-invitee",
+    note: null,
+    invitationUrn: "urn:li:fsd_invitation:7000000000000000000",
+    sentAt: "2026-06-01T00:00:00.000Z",
+  };
+
+  it("reads by invitee id and through the slug symlink", async () => {
+    await cstore.recordInvitation(inv);
+    expect(await cstore.readInvitation(inv.inviteeId)).toEqual(inv);
+    expect(await cstore.readInvitationBySlug("example-invitee")).toEqual(inv);
+    expect(await cstore.readInvitationBySlug("Example-Invitee")).toEqual(inv);
+    expect(await cstore.readInvitationBySlug("nobody")).toBeNull();
+    // An id is not a slug and a slug is not an id.
+    expect(await cstore.readInvitation("example-invitee")).toBeNull();
+  });
+
+  it("aliases a mixed-case public identifier under its normalized slug", async () => {
+    await cstore.recordInvitation({ ...inv, publicIdentifier: "Example-Invit\u00c9e" });
+    expect(await readlink(join(accountDir, "invitations", "example-invit\u00e9e"))).toBe(
+      `${inv.inviteeId}.json`
+    );
+    expect((await cstore.readInvitationBySlug("EXAMPLE-invit%C3%A9e"))?.inviteeId).toBe(
+      inv.inviteeId
+    );
+  });
+
+  it("creates no alias for a public identifier that is not a slug", async () => {
+    for (const bad of ["../escape", "a/b", "..", "with.dot"]) {
+      await cstore.recordInvitation({ ...inv, publicIdentifier: bad });
+    }
+    const names = await readdir(join(accountDir, "invitations"));
+    expect(names).toEqual([`${inv.inviteeId}.json`]);
+    await expect(stat(join(accountDir, "escape"))).rejects.toThrow();
+  });
+
+  it("never reads outside invitations/", async () => {
+    await cstore.recordInvitation(inv);
+    expect(await cstore.readInvitation(`../invitations/${inv.inviteeId}`)).toBeNull();
+    expect(await cstore.readInvitationBySlug(`../invitations/${inv.inviteeId}.json`)).toBeNull();
+    expect(await cstore.readInvitationBySlug("")).toBeNull();
+  });
+
+  it("never mistakes the withdraw log for an invitation", async () => {
+    await cstore.appendWithdrawAttempt({
+      at: "2026-11-30T00:00:00.000Z",
+      target: "x",
+      ok: false,
+      inviteeId: "withdrawals.jsonl",
+      publicIdentifier: "x",
+      invitationUrn: "urn:li:fsd_invitation:7000000000000000000",
+      source: null,
+      reason: "not_pending",
+      message: null,
+      statusCode: null,
+    });
+    expect(await cstore.readInvitation("withdrawals.jsonl")).toBeNull();
+    expect(await cstore.readInvitation("withdrawals")).toBeNull();
+    expect(await cstore.readInvitationBySlug("withdrawals.jsonl")).toBeNull();
+  });
+
+  it("rejects a record whose inviteeId disagrees with its file name", async () => {
+    await cstore.recordInvitation(inv);
+    await writeFile(join(accountDir, "invitations", "ACoOTHER.json"), JSON.stringify(inv), "utf8");
+    expect(await cstore.readInvitation("ACoOTHER")).toBeNull();
+  });
+
+  it("re-recording with withdrawnAt keeps the slug symlink valid", async () => {
+    await cstore.recordInvitation(inv);
+    await cstore.recordInvitation({ ...inv, withdrawnAt: "2026-11-30T00:00:00.000Z" });
+    expect((await cstore.readInvitationBySlug("example-invitee"))?.withdrawnAt).toBe(
+      "2026-11-30T00:00:00.000Z"
+    );
+  });
+
+  it("appendWithdrawAttempt appends one JSON line per attempt", async () => {
+    const base = {
+      target: "example-invitee",
+      inviteeId: inv.inviteeId,
+      publicIdentifier: "example-invitee",
+      invitationUrn: inv.invitationUrn,
+      source: "store" as const,
+      statusCode: null,
+    };
+    await cstore.appendWithdrawAttempt({
+      ...base,
+      at: "2026-11-30T00:00:00.000Z",
+      ok: false,
+      reason: "rejected",
+      message: "Failed to withdraw invitation (response code: null)",
+    });
+    await cstore.appendWithdrawAttempt({
+      ...base,
+      at: "2026-11-30T00:01:00.000Z",
+      ok: true,
+      reason: null,
+      message: null,
+    });
+    const lines = (await readFile(join(accountDir, "invitations", "withdrawals.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l));
+    expect(lines.map((l) => [l.ok, l.reason])).toEqual([
+      [false, "rejected"],
+      [true, null],
+    ]);
   });
 });

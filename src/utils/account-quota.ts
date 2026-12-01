@@ -13,11 +13,12 @@ import {
   defaultCompanyQuota,
   defaultEnrichmentQuota,
   defaultInviteQuota,
+  defaultWithdrawQuota,
   Quota,
   type QuotaWindow,
 } from "./quota.js";
 
-export type QuotaKind = "enrichment" | "company" | "invite";
+export type QuotaKind = "enrichment" | "company" | "invite" | "withdraw";
 
 /** Resolve the effective quota window for a kind, honoring config overrides. */
 export function resolveQuotaWindow(
@@ -40,17 +41,21 @@ export function resolveQuotaWindow(
       windowMs: rl?.companyWindowMs ?? base.windowMs,
     };
   }
+  if (kind === "withdraw") {
+    return { max: rl?.maxWithdrawsPerDay ?? defaultWithdrawQuota().max, windowMs: DAY_MS };
+  }
   const base = defaultInviteQuota(hasSeat);
   return { max: rl?.maxInvitesPerDay ?? base.max, windowMs: DAY_MS };
 }
 
 const LEDGER_KEY: Record<
   QuotaKind,
-  "enrichmentTimestamps" | "companyTimestamps" | "inviteTimestamps"
+  "enrichmentTimestamps" | "companyTimestamps" | "inviteTimestamps" | "withdrawTimestamps"
 > = {
   enrichment: "enrichmentTimestamps",
   company: "companyTimestamps",
   invite: "inviteTimestamps",
+  withdraw: "withdrawTimestamps",
 };
 
 /**

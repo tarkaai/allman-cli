@@ -45,6 +45,7 @@ tests/integration/           Mock network responses
 │   │   ├── RECORD.json              # contact + conversation + sync state (+ group fields)
 │   │   └── messages/YYYY-MM.jsonl
 │   ├── connections/                 # `connections`: {flagshipId}.json + {slug} symlinks
+│   ├── invitations/                 # `connect`/`withdraw`: {inviteeId}.json + {slug} symlinks, withdrawals.jsonl
 │   ├── connections-of/{targetId}/   # `connections-of`: RECORD.json + per-result files + symlinks
 │   ├── {profileId} -> {convId}      # symlink: contact profile ID → 1:1 conversation (never a group)
 │   └── {slug} -> {convId}           # symlink: LinkedIn slug → 1:1 conversation (never a group)
@@ -52,6 +53,23 @@ tests/integration/           Mock network responses
 ```
 
 Slug = the LinkedIn `publicIdentifier` (e.g. `linkedin.com/in/sarah-chen` → `sarah-chen`).
+
+### Slugs: one canonical form (`utils/slug.ts`)
+- `normalizeSlug()` is the only way a slug becomes a lookup key, a comparison, or
+  a file name: percent-decoded, Unicode NFC, lowercased; letters/digits/marks in
+  any script plus `-` and `_`. It returns **null** for anything else — never a
+  best guess. `slugFromUrl()` (every command's target parser) is built on it.
+- **Never truncate.** The old pattern stopped at the first non-ASCII character,
+  so `/in/josé-garcia` became `jos` — a different person. A URL's whole `/in/`
+  segment (up to `/`, `?`, `#`, end) must be a slug or the input is refused.
+- Slug aliases (`{slug}` symlinks in the account dir, `connections/`,
+  `connections-of/`, `invitations/`) are named with the **normalized** slug; a
+  public identifier that isn't a well-formed slug gets no alias. Records keep
+  LinkedIn's raw `publicIdentifier`/`slug` value as data.
+- `store/alias.ts` refuses any alias name that is empty, `.`/`..`, or contains a
+  path separator or NUL (`isSafeAliasName`) — create throws, resolve returns null.
+- Compare a slug from LinkedIn with `normalizeSlug(theirs) === ours`, not
+  `toLowerCase()`. A slug interpolated into a URL goes through `encodeURIComponent`.
 
 ### Group conversations
 `sync` and `listen` store group threads alongside 1:1 threads; both are built by
@@ -213,7 +231,8 @@ an account is provisioned for higher-volume work:
   connections sweep is a bulk list operation charged per *page* of up to 100
   people — it is not billed as per-person enrichment.
 - Override per account in `config.json` → `rateLimit`: `maxEnrichments`,
-  `enrichmentWindowMs`, `maxInvitesPerDay`, `minInviteIntervalMs`.
+  `enrichmentWindowMs`, `maxInvitesPerDay`, `minInviteIntervalMs`,
+  `maxWithdrawsPerDay`, `minWithdrawIntervalMs`.
 
 ### SSE parsing
 Stream from `https://www.linkedin.com/realtime/connect?rc=1` with `Accept: text/event-stream`.
@@ -261,6 +280,7 @@ allman connections [--salesnav|--flagship] [--limit N] [--csv <path>] [--no-save
 allman connections-of <slug> [--flagship|--salesnav] [--region <ids>] [--exclude-region <ids>] [--seniority <ids>] [--exclude-seniority <ids>] [--relationship 1st|2nd|all] [--slice] [--limit N] [--csv <path>] [--no-save] [--json]
 allman enrich [target] [--deep] [--force] [--limit N] [--json]
 allman connect <slug|url|urn> [--note <text>] [--dry-run] [--json]
+allman withdraw <slug|url|urn> [--dry-run] [--json]   # withdraw a pending sent invitation
 allman store path|commit|status
 ```
 
@@ -360,6 +380,58 @@ before touching either:
   so the data moved behind GraphQL). See `endpoints/relationships.ts`. A store
   miss means "not known locally", not "definitely not connected" — LinkedIn
   still rejects true duplicates server-side.
+
+### Withdrawing invitations (`withdraw`) — verified live 2026-11-30
+- LinkedIn's invitation manager is **SDUI**, not voyager REST: it posts actions to
+  `/flagship-web/rsc-action/actions/…` and answers with a React Server Components
+  stream (`<id>:<json>` lines, `application/octet-stream`) that axios returns as a
+  **string**. Both calls go through `LinkedInApiClient.request()` like everything
+  else (cookies, csrf, proxy); the default voyager headers are accepted. Captured
+  from the web client — see the header comment in `endpoints/invitations.ts`.
+- **List** — `POST actions/pagination?sduiid=…pagers.mynetwork.scribeSentInvitationManagerList`,
+  `invitationStartIndex` 0, 10, 20… (page size is fixed at 10, newest first). We
+  parse only each card's Withdraw-button payload (`profileUrn`, `inviteeVanityName`,
+  `firstName`, `lastName`, `invitationUrn.invitationId`): every `"payload":{…}` is
+  brace-matched and `JSON.parse`d as ONE object that must itself hold both ids, so
+  an id is never paired with a neighbouring card's profile. Don't parse anything
+  else out of the stream.
+- **The list fails closed** (`readSentInvitationsPage`, `SentListUnreadableError`):
+  a body that isn't an RSC stream, an invitation id in the stream that no parsed
+  card owns, or hitting the 100-page cap is `list_unreadable` — never "not
+  pending". `findSentInvitation` returning `invitation: null` means the whole
+  list was read.
+- **Withdraw** — `POST actions/server-request?sduiid=…requests.mynetwork.addaWithdrawInvitation`.
+  Required: `profileUrn` (a **bare** profile id, no `urn:li:` prefix) and
+  `invitationUrn: { invitationId }`. Names/vanity only personalise the toast.
+- **Outcomes**: success = HTTP 200 with `response.errors: []`; unknown invitation =
+  HTTP 200 with `errors: [{ message: "Failed to withdraw invitation (response code: null)" }]`;
+  malformed id = HTTP 500. `parseWithdrawResponse` treats anything it can't
+  recognise as a failure. **The call is idempotent** — an already-withdrawn
+  invitation also returns success.
+- **Flow** (`commands/withdraw.ts`): local `invitations/` record → one request
+  (the stored id is trusted on purpose — the list walk is the rare path);
+  otherwise walk the sent list (1–3s between pages) and create a record with
+  `origin: "linkedin"`, `sentAt: null`. Success stamps `withdrawnAt`.
+- **A `withdrawnAt` record short-circuits for 20 days only** (`WITHDRAWN_TRUST_MS`
+  = LinkedIn's 3-week block − 1 day). Older than that, the record is never used
+  as the thing to withdraw: the sent list decides (new pending invitation →
+  withdraw it; none → "already withdrawn", confirmed).
+- **Logging**: every non-dry-run run that reaches a session appends to
+  `invitations/withdrawals.jsonl` — success or failure (`reason`: `not_pending` |
+  `already_connected` | `rejected` | `list_unreadable` | `quota_exceeded` |
+  `request_failed`) — and commits *before* the non-zero exit (`output.error(…, 1)`
+  exits immediately, so nothing may come after it). **`--dry-run` writes and
+  commits nothing**, on any path. After a successful withdraw the log line is
+  written first, then the record; a failed write warns but never hides the
+  withdraw.
+- **Limits**: 5s spacing + 50/rolling day (`AccountQuota` kind `withdraw`,
+  `rate-state.json:withdrawTimestamps`, `rateLimit.maxWithdrawsPerDay`), same for
+  seat and no seat. Each list-path withdraw re-walks the list from page 0.
+- **Policy** (linkedin.com/help/linkedin/answer/a568295): withdraw any time before
+  acceptance; recipient not notified; no re-invite to the same member for up to
+  3 weeks (`REINVITE_COOLDOWN_MS` — `connect` refuses inside it, allows after);
+  can't be restored; no bulk withdraw (one per run, `rateLimit.minWithdrawIntervalMs`,
+  default 5s, persisted as `rate-state.json:lastWithdrawAt`).
 
 ## Environment variables
 

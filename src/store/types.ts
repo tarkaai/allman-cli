@@ -41,6 +41,8 @@ export interface AccountRateState {
   lastMessageSentAt: number;
   /** Unix ms timestamp of the last outbound connection invitation. */
   lastInviteSentAt?: number;
+  /** Unix ms timestamp of the last invitation withdraw. */
+  lastWithdrawAt?: number;
   /**
    * Rolling-window quota ledgers (unix ms timestamps, pruned to their window).
    * Persisted so per-day/per-hour caps survive process restarts.
@@ -48,6 +50,7 @@ export interface AccountRateState {
   enrichmentTimestamps?: number[];
   companyTimestamps?: number[];
   inviteTimestamps?: number[];
+  withdrawTimestamps?: number[];
 }
 
 /** inbox-state.json — tracks what messages have been shown in `inbox`. Not git-committed. */
@@ -75,6 +78,8 @@ export interface AccountConfig {
     minMessageIntervalMs: number;
     /** Minimum ms between outbound connection invitations. Default: 60000 (1/min). */
     minInviteIntervalMs?: number;
+    /** Minimum ms between invitation withdraws. Default: 5000. */
+    minWithdrawIntervalMs?: number;
     /**
      * Volume caps for the two sensitive endpoints. Defaults are seat-aware —
      * with a Sales Navigator seat: 100 enrichments/hour, 40 invites/day;
@@ -92,6 +97,8 @@ export interface AccountConfig {
     /** Window for `maxCompanyLookups`, in ms (default: 1h with a seat, 24h without). */
     companyWindowMs?: number;
     maxInvitesPerDay?: number;
+    /** Max invitation withdraws per rolling day. Default: 50. */
+    maxWithdrawsPerDay?: number;
   };
   /** Optional git remote for message history backup */
   git?: {
