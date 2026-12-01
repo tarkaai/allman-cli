@@ -10,6 +10,26 @@ import { access, mkdir, readlink, symlink, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
 /**
+ * An alias is a single file name inside `parentDir`. Slugs, ids and names that
+ * come from LinkedIn or the command line must never be able to address
+ * anything else, so every helper below refuses a name that is empty, `.`/`..`,
+ * or contains a path separator or NUL.
+ */
+export function isSafeAliasName(alias: string): boolean {
+  return (
+    typeof alias === "string" &&
+    alias.length > 0 &&
+    alias !== "." &&
+    alias !== ".." &&
+    !/[/\\\0]/.test(alias)
+  );
+}
+
+function assertSafeAliasName(alias: string): void {
+  if (!isSafeAliasName(alias)) throw new Error(`Unsafe alias name: ${JSON.stringify(alias)}`);
+}
+
+/**
  * Ensure a directory exists for `id` inside `parentDir`.
  * Creates `{parentDir}/{id}/` if it doesn't exist.
  */
@@ -27,6 +47,7 @@ export async function ensureDir(parentDir: string, id: string): Promise<string> 
  * - If alias doesn't exist → creates it
  */
 export async function ensureAlias(parentDir: string, alias: string, target: string): Promise<void> {
+  assertSafeAliasName(alias);
   const linkPath = join(parentDir, alias);
 
   try {
@@ -53,6 +74,7 @@ export async function ensureAlias(parentDir: string, alias: string, target: stri
  * Use this only when the target is expected to change (e.g., slug updated after resolution).
  */
 export async function forceAlias(parentDir: string, alias: string, target: string): Promise<void> {
+  assertSafeAliasName(alias);
   const linkPath = join(parentDir, alias);
   try {
     const existing = await readlink(linkPath);
@@ -66,6 +88,7 @@ export async function forceAlias(parentDir: string, alias: string, target: strin
 
 /** Remove a symlink, but only while it still points at `target`. */
 export async function removeAlias(parentDir: string, alias: string, target: string): Promise<void> {
+  if (!isSafeAliasName(alias)) return;
   const linkPath = join(parentDir, alias);
   try {
     if ((await readlink(linkPath)) === target) await unlink(linkPath);
@@ -79,6 +102,7 @@ export async function removeAlias(parentDir: string, alias: string, target: stri
  * Returns null if the alias doesn't exist and isn't a direct directory.
  */
 export async function resolveAlias(parentDir: string, aliasOrId: string): Promise<string | null> {
+  if (!isSafeAliasName(aliasOrId)) return null;
   const path = join(parentDir, aliasOrId);
   try {
     // Try symlink first
