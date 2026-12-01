@@ -19,6 +19,13 @@ export interface LoginOptions {
   cdpUrl?: string;
   /** Import cookies from a file (`-` = stdin) instead of using a browser. */
   cookies?: string;
+  /**
+   * `--new-account`: this login adds an account that is not in the store yet.
+   * It therefore has no saved proxy to honour — none is borrowed from the
+   * store's other accounts, and the "name the account" refusal does not apply.
+   * (Front-ends use this for their "Add account" action.)
+   */
+  newAccount?: boolean;
   json?: boolean;
   /** Warm + capture the Sales Navigator seat cookie during login. Default true;
    *  set false (via --no-salesnav) to skip the optional SalesNav visit. */
@@ -52,7 +59,17 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   // default every other command honours). Only --account may create an alias.
   const namedAccount = options.account ?? (process.env.ALLMAN_ACCOUNT || undefined);
 
-  if (namedAccount) {
+  if (options.newAccount && options.account && (await store.accounts.resolveId(options.account))) {
+    output.error(
+      `--new-account was given, but "${options.account}" is already an account in this store. ` +
+        "Drop --new-account to re-authenticate it.",
+      1
+    );
+    return;
+  }
+
+  // --new-account: nothing in the store (or $ALLMAN_ACCOUNT) describes this login.
+  if (namedAccount && !(options.newAccount && !options.account)) {
     const resolved = await store.accounts.resolveId(namedAccount);
     if (resolved) {
       existingProfileId = resolved;
@@ -74,7 +91,7 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   // proxy is the one to use. This borrows only its proxy: its cookies are not
   // injected and its identity is not assumed.
   let proxyAccountId = existingProfileId;
-  if (!proxyAccountId && !namedAccount) {
+  if (!proxyAccountId && !namedAccount && !options.newAccount) {
     const all = await store.accounts.list();
     if (all.length === 1) proxyAccountId = all[0] ?? null;
   }
@@ -87,14 +104,14 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
   // until after its session has been used for an identity lookup — which would
   // go out directly. If this store has proxied accounts, that could be one of
   // them, so ask instead of guessing.
-  if (!effectiveProxy && !removeProxy && !namedAccount) {
+  if (!effectiveProxy && !removeProxy && !namedAccount && !options.newAccount) {
     const proxied = await proxiedAccounts(store);
     if (proxied.length > 0) {
       output.error(
         `This store has ${proxied.length === 1 ? "an account" : "accounts"} with a saved proxy ` +
           `(${proxied.join(", ")}). Say which account you are logging in to so its proxy is used ` +
-          "from the first request: `allman login --account <slug>` (or set ALLMAN_ACCOUNT). For a new account, pass " +
-          "`--account <new-name>` (add `--proxy <host:port>` to give it a proxy).",
+          "from the first request: `allman login --account <slug>` (or set ALLMAN_ACCOUNT). To add an account " +
+          "that is not in this store yet, pass `--new-account` (with `--proxy <host:port>` to give it a proxy).",
         1
       );
       return;

@@ -123,6 +123,7 @@ On success, writes `AUTH.json` and `COOKIES.json` to the store and creates a slu
 | `--account <slug>` | Account name to create or re-authenticate |
 | `--proxy <spec>` | HTTP proxy for this account, saved to `config.json`. `host:port`, `host:port:user:pass`, or `http://user:pass@host:port`. See [Proxy support](#proxy-support). |
 | `--no-proxy` | Remove the account's saved proxy |
+| `--new-account` | Add an account that is not in the store yet. No saved proxy is assumed for it; combine with `--proxy` to give it one |
 | `--cdp-url <url>` | Log in with a remote browser over CDP instead of launching one |
 | `--cookies <file>` | Log in by importing cookies (`-` for stdin) |
 | `--no-salesnav` | Skip the optional Sales Navigator seat capture (browser flows) |
@@ -968,7 +969,7 @@ A proxy is configured **per account** (`allman login --proxy …`, stored in tha
 Notes:
 
 - Only HTTP proxies (`CONNECT` tunnelling) are supported; SOCKS is not. TLS to LinkedIn is verified end-to-end through the tunnel, so the proxy cannot read the session. A TLS-intercepting proxy will therefore fail.
-- **Name the account when logging in.** Until a login finishes the CLI can't tell which account it is, so it can't know which proxy applies. If the store has several accounts and any of them has a saved proxy, `allman login` without an account is refused; use `--account <slug>` or `ALLMAN_ACCOUNT` (an existing account's proxy is then used for the browser and the identity lookup), or `--account <new-name>` for a new account. A store with a single account needs no flag: that account is the default, and its proxy is used. If the session turns out to belong to a different, proxied account than the one named, the CLI warns that this login ran without that proxy.
+- **Name the account when logging in.** Until a login finishes the CLI can't tell which account it is, so it can't know which proxy applies. If the store has several accounts and any of them has a saved proxy, `allman login` without an account is refused; use `--account <slug>` or `ALLMAN_ACCOUNT` (an existing account's proxy is then used for the browser and the identity lookup), or `--new-account` to add an account that isn't in the store yet (it runs without a proxy unless you also pass `--proxy`). A store with a single account needs no flag: that account is the default, and its proxy is used. If the session turns out to belong to a different, proxied account than the one named, the CLI warns that this login ran without that proxy.
 - **`NO_PROXY` is refused, not obeyed.** If `NO_PROXY` / `no_proxy` in the environment covers the LinkedIn host (`*`, `linkedin.com`, `.linkedin.com`, …), requests for a proxied account are not sent and the error says why. The runtime would otherwise route them around the proxy. `HTTP_PROXY` / `HTTPS_PROXY` do not override or stack on top of an account proxy.
 - When the proxy itself refuses a connection (blocked destination, quota, bad credentials), the error says the proxy refused it — it is not reported as an expired LinkedIn session or a LinkedIn rate limit.
 - `allman login --no-proxy --account <slug>` removes it. `allman status` shows the proxy host and port (never credentials).

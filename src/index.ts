@@ -71,6 +71,10 @@ program
   )
   .option("--no-proxy", "remove this account's saved proxy")
   .option(
+    "--new-account",
+    "add an account that is not in the store yet (no saved proxy is assumed for it)"
+  )
+  .option(
     "--cdp-url <url>",
     "log in with a remote browser over CDP (Browserbase, Browserless, any Chrome) instead of a local one"
   )
@@ -88,6 +92,7 @@ program
       // string = set this proxy, false = --no-proxy, anything else = leave as is
       proxy: typeof opts.proxy === "string" || opts.proxy === false ? opts.proxy : undefined,
       cdpUrl: opts.cdpUrl,
+      newAccount: opts.newAccount,
       cookies: opts.cookies,
       salesnav: opts.salesnav,
       json: opts.json ?? globalOpts.json,

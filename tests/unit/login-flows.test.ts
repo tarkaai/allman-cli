@@ -224,6 +224,96 @@ describe("login: account proxy", () => {
     expect(h.runCdpLogin).not.toHaveBeenCalled();
   });
 
+  describe('--new-account (a front-end\'s "Add account")', () => {
+    const OTHER = "ACoSYNTH0000000000000000000000000OTHER";
+    const asOther = () =>
+      h.runLogin.mockResolvedValue({
+        success: true,
+        profileUrn: `urn:li:fsd_profile:${OTHER}`,
+        name: "Other Person",
+        headline: null,
+        profileUrl: null,
+        imageUrl: null,
+        cookieJar: JAR,
+      });
+
+    it("is not refused in a store with several accounts and a proxied one", async () => {
+      await seedAccount({ proxy: PROXY });
+      await seedSecondAccount();
+      asOther();
+
+      await loginCommand({ store: h.storePath, salesnav: false, newAccount: true });
+
+      expect(h.runLogin.mock.calls[0]?.[0].proxy).toBeUndefined();
+      const auth = JSON.parse(await readFile(join(h.storePath, OTHER, "AUTH.json"), "utf8"));
+      expect(auth.status).toBe("authenticated");
+    });
+
+    it("does not borrow the proxy of the store's only account", async () => {
+      await seedAccount({ proxy: PROXY });
+      asOther();
+
+      await loginCommand({ store: h.storePath, salesnav: false, newAccount: true });
+
+      expect(h.runLogin).toHaveBeenCalledWith(
+        expect.objectContaining({ proxy: undefined, existingCookieJar: null })
+      );
+      for (const call of h.buildApiClient.mock.calls) expect(call[2]).toBeUndefined();
+    });
+
+    it("ignores ALLMAN_ACCOUNT — that names an existing account, not the new one", async () => {
+      await seedAccount({ proxy: PROXY });
+      process.env.ALLMAN_ACCOUNT = "synth-person";
+      asOther();
+
+      await loginCommand({ store: h.storePath, salesnav: false, newAccount: true });
+
+      expect(h.runLogin.mock.calls[0]?.[0].proxy).toBeUndefined();
+      expect(h.runLogin.mock.calls[0]?.[0].existingCookieJar).toBeNull();
+    });
+
+    it("takes --proxy for the new account and saves it there only", async () => {
+      await seedAccount();
+      asOther();
+
+      await loginCommand({
+        store: h.storePath,
+        salesnav: false,
+        newAccount: true,
+        proxy: "proxy.example:8080:alice:a:b",
+      });
+
+      expect(h.runLogin).toHaveBeenCalledWith(expect.objectContaining({ proxy: PROXY }));
+      expect((await readConfig(OTHER)).proxy).toEqual(PROXY);
+      await expect(readConfig(ME_ID)).rejects.toThrow(); // the existing account's config untouched
+    });
+
+    it("warns if the 'new' account turns out to be an existing proxied one", async () => {
+      await seedAccount({ proxy: PROXY });
+
+      await loginCommand({ store: h.storePath, salesnav: false, newAccount: true }); // logs in as synth-person
+
+      expect(logged()).toMatch(/saved proxy \(proxy\.example:8080\) but this login did not use it/);
+      expect((await readConfig()).proxy).toEqual(PROXY);
+    });
+
+    it("contradicts --account naming an existing account", async () => {
+      await seedAccount();
+      const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as never);
+
+      await loginCommand({
+        store: h.storePath,
+        salesnav: false,
+        newAccount: true,
+        account: "synth-person",
+      });
+
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(logged()).toMatch(/already an account in this store/);
+      expect(h.runLogin).not.toHaveBeenCalled();
+    });
+  });
+
   it("ALLMAN_ACCOUNT names the account just as --account does", async () => {
     await seedAccount({ proxy: PROXY });
     await seedSecondAccount();

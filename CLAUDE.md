@@ -157,7 +157,9 @@ account's cookies. The rules, enforced by `tests/unit/proxy-transport.test.ts`:
 - `login` can't know the account (hence its proxy) before the session exists. The
   account is `--account`, else `$ALLMAN_ACCOUNT`, else the store's only account (proxy
   only — its cookies/identity are never assumed). With several accounts, any of them
-  proxied, and none named, it refuses to run.
+  proxied, and none named, it refuses to run. `--new-account` (what the Mac app's
+  "Add account" passes) says the account isn't in the store: no proxy is borrowed and
+  the refusal doesn't apply.
 
 ### Login flows (browser-agnostic)
 `login` only needs a cookie jar, so `commands/login.ts` talks to a `LoginFlow`
@@ -244,7 +246,7 @@ This separation is mandatory — agents parse stdout.
 ## Commands
 
 ```
-allman login [--account <slug>] [--proxy host:port[:user:pass] | --no-proxy] [--cdp-url <url> | --cookies <file|->]
+allman login [--account <slug> | --new-account] [--proxy host:port[:user:pass] | --no-proxy] [--cdp-url <url> | --cookies <file|->]
 allman logout [--account <slug>]
 allman status [--account <slug>] [--json]
 allman sync [--account <slug>] [--since 3mo|6mo|1y|YYYY-MM-DD]
