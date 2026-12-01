@@ -99,6 +99,7 @@ export function parseInvitationUrn(resp: InviteResponse): string | null {
 //             = 0, 10, 20… Every card carries its Withdraw button's payload
 //             (profile id, vanity name, names, invitation id) — that is what
 //             we read; nothing else in the stream is stable enough to parse.
+//             Reading fails closed: see `readSentInvitationsPage`.
 //
 //   withdraw  POST /flagship-web/rsc-action/actions/server-request
 //                  ?sduiid=com.linkedin.sdui.requests.mynetwork.addaWithdrawInvitation
@@ -155,52 +156,117 @@ function sduiArguments(payload: Record<string, unknown>) {
   };
 }
 
-/** Decode a JSON string literal's contents (handles `\"`, `\uXXXX`, …). */
-function jsonStringValue(raw: string): string {
-  try {
-    return JSON.parse(`"${raw}"`) as string;
-  } catch {
-    return raw;
+/** LinkedIn's sent-invitations list came back in a form we can't read reliably. */
+export class SentListUnreadableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SentListUnreadableError";
   }
-}
-
-function field(chunk: string, name: string): string | null {
-  const m = chunk.match(new RegExp(`"${name}":"((?:[^"\\\\]|\\\\.)*)"`));
-  return m?.[1] ? jsonStringValue(m[1]) : null;
 }
 
 /**
+ * The JSON object that opens at `text[open]` (`{`), found by brace matching
+ * that respects strings and escapes. Null if it never closes.
+ */
+function balancedObject(text: string, open: number): string | null {
+  let depth = 0;
+  let inString = false;
+  for (let i = open; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (ch === "\\") i++;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) return text.slice(open, i + 1);
+    }
+  }
+  return null;
+}
+
+const PAYLOAD_KEY = '"payload":';
+const str = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null);
+
+/**
  * Pull the invitations out of one pager response. Each card's Withdraw button
- * embeds `{"payload":{"profileUrn":…,"inviteeVanityName":…,"firstName":…,
- * "lastName":…,"invitationUrn":{"invitationId":"…"}}}`; we anchor on the
- * invitation id and read the payload it closes. Exposed for tests.
+ * embeds `"payload":{"profileUrn":…,"inviteeVanityName":…,"firstName":…,
+ * "lastName":…,"invitationUrn":{"invitationId":"…"}}`.
+ *
+ * A card is accepted only when that payload parses as ONE complete JSON object
+ * whose own fields carry both the profile id and the invitation id — so an id
+ * can never be paired with a profile from a neighbouring card. Anything that
+ * doesn't fit is skipped here; `readSentInvitationsPage` turns "ids we could
+ * not attribute" into an error. Exposed for tests.
  */
 export function parseSentInvitationsPage(body: unknown): SentInvitation[] {
-  let text = typeof body === "string" ? body : JSON.stringify(body ?? "");
-  // Tolerate the payload arriving inside a JSON string (escaped quotes).
-  if (!text.includes('"invitationId":"') && text.includes('\\"invitationId\\":\\"')) {
-    text = text.replace(/\\"/g, '"');
-  }
+  const text = sduiText(body);
   const out: SentInvitation[] = [];
   const seen = new Set<string>();
-  for (const m of text.matchAll(/"invitationUrn":\{"invitationId":"(\d+)"\}/g)) {
-    const invitationId = m[1] as string;
+  for (let at = text.indexOf(PAYLOAD_KEY); at >= 0; at = text.indexOf(PAYLOAD_KEY, at + 1)) {
+    const open = at + PAYLOAD_KEY.length;
+    if (text[open] !== "{") continue;
+    const json = balancedObject(text, open);
+    if (!json) continue;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(json) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const invitationId = str((payload.invitationUrn as { invitationId?: unknown })?.invitationId);
+    const profileId = str(payload.profileUrn)?.replace(/^urn:li:fsd_profile:/, "");
+    if (!invitationId || !/^\d+$/.test(invitationId) || !profileId) continue;
     if (seen.has(invitationId)) continue;
-    const start = text.lastIndexOf('"payload":{', m.index);
-    if (start < 0) continue;
-    const chunk = text.slice(start, m.index);
-    const profileId = field(chunk, "profileUrn")?.replace(/^urn:li:fsd_profile:/, "");
-    if (!profileId) continue;
     seen.add(invitationId);
     out.push({
       invitationId,
       profileId,
-      slug: field(chunk, "inviteeVanityName") || null,
-      firstName: field(chunk, "firstName") || null,
-      lastName: field(chunk, "lastName") || null,
+      slug: str(payload.inviteeVanityName),
+      firstName: str(payload.firstName),
+      lastName: str(payload.lastName),
     });
   }
   return out;
+}
+
+/** The response as text, with a payload that arrived inside a JSON string unescaped. */
+function sduiText(body: unknown): string {
+  const text = typeof body === "string" ? body : JSON.stringify(body ?? "");
+  return !text.includes('"invitationId":"') && text.includes('\\"invitationId\\":\\"')
+    ? text.replace(/\\"/g, '"')
+    : text;
+}
+
+/**
+ * Parse one pager response, failing closed. Throws SentListUnreadableError when
+ * the body is not an SDUI stream at all (an HTML interstitial served with HTTP
+ * 200), or when it mentions invitations we could not read — every invitation
+ * id in the stream must belong to a parsed card. A stream with no invitations
+ * in it is a genuine end of list and returns []. Exposed for tests.
+ */
+export function readSentInvitationsPage(body: unknown): SentInvitation[] {
+  const text = sduiText(body);
+  if (typeof body !== "string" || !/^[0-9a-f]+:/m.test(text)) {
+    throw new SentListUnreadableError(
+      "LinkedIn's sent-invitations list did not come back as the expected stream."
+    );
+  }
+  const cards = parseSentInvitationsPage(text);
+  const idsInStream = new Set(
+    [...text.matchAll(/"invitationId":"?([^",}\s]+)/g)].map((m) => m[1] as string)
+  );
+  const unread = [...idsInStream].filter((id) => !cards.some((c) => c.invitationId === id));
+  if (unread.length > 0 || (cards.length === 0 && /INVITATION_MANAGER_WITHDRAW/.test(text))) {
+    throw new SentListUnreadableError(
+      "LinkedIn's sent-invitations list has changed shape: " +
+        `${unread.length || "some"} invitation(s) on the page could not be read.`
+    );
+  }
+  return cards;
 }
 
 /** Fetch one page (10) of pending sent connection invitations, newest first. */
@@ -252,7 +318,7 @@ export async function listSentInvitationsPage(
       },
     },
   });
-  return parseSentInvitationsPage(resp);
+  return readSentInvitationsPage(resp);
 }
 
 export interface FindSentInvitationResult {
@@ -264,6 +330,10 @@ export interface FindSentInvitationResult {
 /**
  * Walk the sent-invitations pager until `match` hits, stopping at the first
  * page that brings nothing new. `pause` runs between pages (pacing).
+ *
+ * `invitation: null` means the WHOLE list was read and nobody matched. A list
+ * that could not be read to its end throws SentListUnreadableError instead, so
+ * "not found" is never reported on partial information.
  */
 export async function findSentInvitation(
   client: LinkedInApiClient,
@@ -275,12 +345,14 @@ export async function findSentInvitation(
     if (page > 0) await pause();
     const batch = await listSentInvitationsPage(client, page * SENT_INVITATIONS_PAGE_SIZE);
     const fresh = batch.filter((inv) => !seen.has(inv.invitationId));
-    if (fresh.length === 0) break;
+    if (fresh.length === 0) return { invitation: null, scanned: seen.size };
     for (const inv of fresh) seen.add(inv.invitationId);
     const hit = fresh.find(match);
     if (hit) return { invitation: hit, scanned: seen.size };
   }
-  return { invitation: null, scanned: seen.size };
+  throw new SentListUnreadableError(
+    `Stopped after ${seen.size} sent invitations without reaching the end of the list.`
+  );
 }
 
 export interface WithdrawInvitationInput {

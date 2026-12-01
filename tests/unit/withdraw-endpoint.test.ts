@@ -12,6 +12,8 @@ import {
   listSentInvitationsPage,
   parseSentInvitationsPage,
   parseWithdrawResponse,
+  readSentInvitationsPage,
+  SentListUnreadableError,
   WithdrawRejectedError,
   withdrawInvitation,
 } from "@/linkedin/api/endpoints/invitations.js";
@@ -108,6 +110,75 @@ describe("parseSentInvitationsPage", () => {
   });
 });
 
+describe("parseSentInvitationsPage: an id is never paired with another card's profile", () => {
+  const A = card(ID_A, "synthetic-one", "Syn", "One", "7000000000000000001");
+
+  it("skips an id whose fields are not under their own payload object", () => {
+    // Second card's fields under a key other than `payload`: looking back from
+    // its id, the nearest `"payload":{` is card A's.
+    const stray = card(ID_B, "synthetic-two", "Bee", "Two", "7000000000000000002").replace(
+      '"payload":{',
+      '"args":{'
+    );
+    const parsed = parseSentInvitationsPage(pageBody(A, stray));
+    expect(parsed).toEqual([expect.objectContaining({ profileId: ID_A, slug: "synthetic-one" })]);
+    expect(parsed.some((c) => c.invitationId === "7000000000000000002")).toBe(false);
+  });
+
+  it("skips a payload that never closes or is not valid JSON", () => {
+    const truncated = card(ID_B, "synthetic-two", "Bee", "Two", "7000000000000000002").slice(
+      0,
+      -150
+    );
+    expect(parseSentInvitationsPage(pageBody(A) + truncated)).toHaveLength(1);
+  });
+
+  it("requires the profile id and a numeric invitation id on the payload itself", () => {
+    const noProfile =
+      '{"payload":{"inviteeVanityName":"x","invitationUrn":{"invitationId":"7000000000000000003"}}}';
+    const nested = `{"payload":{"inner":{"profileUrn":"${ID_B}"},"invitationUrn":{"invitationId":"7000000000000000004"}}}`;
+    const notNumeric = `{"payload":{"profileUrn":"${ID_B}","invitationUrn":{"invitationId":"abc"}}}`;
+    expect(parseSentInvitationsPage(pageBody(noProfile, nested, notNumeric))).toEqual([]);
+  });
+
+  it("is not confused by braces and quotes inside names", () => {
+    const tricky = card(ID_A, "synthetic-one", 'Sy}n \\"{', "O}ne", "7000000000000000001");
+    expect(parseSentInvitationsPage(pageBody(tricky))[0]).toMatchObject({
+      firstName: 'Sy}n "{',
+      lastName: "O}ne",
+      invitationId: "7000000000000000001",
+    });
+  });
+});
+
+describe("readSentInvitationsPage (fails closed)", () => {
+  const A = card(ID_A, "synthetic-one", "Syn", "One", "7000000000000000001");
+
+  it("returns the cards of a healthy page, and [] for a stream with none", () => {
+    expect(readSentInvitationsPage(pageBody(A))).toHaveLength(1);
+    expect(readSentInvitationsPage('1:[]\n0:{"items":[]}')).toEqual([]);
+  });
+
+  it("throws on a body that is not an SDUI stream", () => {
+    for (const body of ["<html><body>Sign in</body></html>", "", undefined, { some: "json" }]) {
+      expect(() => readSentInvitationsPage(body)).toThrow(SentListUnreadableError);
+    }
+  });
+
+  it("throws when the page holds an invitation id it could not attribute", () => {
+    const stray = card(ID_B, "synthetic-two", "Bee", "Two", "7000000000000000002").replace(
+      '"payload":{',
+      '"args":{'
+    );
+    expect(() => readSentInvitationsPage(pageBody(A, stray))).toThrow(/changed shape/);
+  });
+
+  it("throws when cards are present but none is readable", () => {
+    const renamed = A.replace('"invitationUrn":{"invitationId":', '"invitation":{"id":');
+    expect(() => readSentInvitationsPage(pageBody(renamed))).toThrow(SentListUnreadableError);
+  });
+});
+
 describe("listSentInvitationsPage", () => {
   it("posts the web client's pager action for SENT connection invitations", async () => {
     const request = vi.fn().mockResolvedValue(pageBody());
@@ -155,6 +226,26 @@ describe("findSentInvitation", () => {
     const res = await findSentInvitation(client, () => false);
     expect(res).toEqual({ invitation: null, scanned: 2 });
     expect(starts).toEqual([0, 10, 20]);
+  });
+
+  it("throws rather than report 'not found' when it hits the page cap", async () => {
+    let n = 0;
+    const request = vi
+      .fn()
+      .mockImplementation(async () =>
+        pageBody(card(ID_A, "someone", "S", "O", String(7000000000000000000n + BigInt(++n))))
+      );
+    await expect(
+      findSentInvitation({ request } as unknown as LinkedInApiClient, () => false)
+    ).rejects.toThrow(SentListUnreadableError);
+    expect(request).toHaveBeenCalledTimes(100);
+  });
+
+  it("throws when page 0 is unreadable, instead of 'nothing pending'", async () => {
+    const request = vi.fn().mockResolvedValue("<html>interstitial</html>");
+    await expect(
+      findSentInvitation({ request } as unknown as LinkedInApiClient, () => true)
+    ).rejects.toThrow(SentListUnreadableError);
   });
 
   it("stops if LinkedIn keeps returning the same page", async () => {
