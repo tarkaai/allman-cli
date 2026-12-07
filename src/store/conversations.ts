@@ -19,6 +19,7 @@ import { createReadStream as fsCreateReadStream } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { normalizeSlug } from "../utils/slug.js";
 import { ensureAlias, ensureDir, forceAlias, removeAlias, resolveAlias } from "./alias.js";
 import type { StoreGit } from "./git.js";
 import type { ConversationRecord, StoredMessage, SyncState } from "./types.js";
@@ -149,8 +150,9 @@ export class ConversationStore {
     );
 
     // A slug that changed (or was cleared) leaves its old alias pointing here.
-    if (existing?.slug && existing.slug !== merged.slug) {
-      await removeAlias(this.accountDir, existing.slug, convId).catch(() => {});
+    const oldAlias = normalizeSlug(existing?.slug);
+    if (oldAlias && oldAlias !== normalizeSlug(merged.slug)) {
+      await removeAlias(this.accountDir, oldAlias, convId).catch(() => {});
     }
 
     if (!merged.isGroup) {
@@ -160,9 +162,11 @@ export class ConversationStore {
       }
 
       // Create slug symlink → convId (only if slug is resolved)
-      if (merged.slug) {
+      // The alias name is the normalized slug — the form every lookup uses.
+      const alias = normalizeSlug(merged.slug);
+      if (alias) {
         // Use forceAlias for slug since it may be newly resolved
-        await forceAlias(this.accountDir, merged.slug, convId).catch(() => {});
+        await forceAlias(this.accountDir, alias, convId).catch(() => {});
       }
     }
 
